@@ -18,6 +18,9 @@ Proven in-game 2026-10-21 (see the project notes "new outfit slots"):
   name and by its root DTP id ("mesh package", how the wardrobe tells outfits apart);
 * removing the mod while the outfit is equipped falls back to the hero's default outfit.
 
+``native_components`` picks which of the base outfit's separate objects (hoodie, cape, hair) the outfit keeps;
+``native_colourways`` gives those objects colours of their own (colourways.py).
+
 Ids are stable (derived from mod name + key) because saves store the outfit id.
 """
 from __future__ import annotations
@@ -34,7 +37,7 @@ from ..archive.names import fnv1a64
 from ..formats import locstr
 from ..formats.dtp import DTP
 from ..formats.reloc import SLOT_ORDER
-from . import api, catalog as CAT, custom, modbuild
+from . import api, catalog as CAT, colourways as CW, custom, modbuild
 
 OUTFIT_ROOT = 0x13CA0
 OUT_REC, CW_REC, CAT_NODE, COST_REC, APP_REC = 0x160, 0xC0, 0x1F8, 0x18, 0x38
@@ -70,6 +73,8 @@ class Spec:
     # exactly as builds before 2026-11-06 did.
     native_components: Optional[dict] = None
     native_variant_selector: Optional[int] = None
+    # own colourways of inherited components: [{component, object, base, mesh, package_id}] (see colourways.py)
+    native_colourways: List[dict] = field(default_factory=list)
 
     def record(self) -> dict:
         return asdict(self)
@@ -458,8 +463,9 @@ def _check_bindings(payload: bytes, stock: List[tuple], expect: List[tuple], drm
 
 
 def _binding_reps(fs, assets, od: DTP, bound: list, n_before: int, objects: Dict[str, int],
-                  lines: List[str], drm: str, shaped: Dict[str, List[int]]) -> list:
-    """One replacement per native component-binding table among ``assets`` (nothing if unused)."""
+                  lines: List[str], drm: str, shaped: Dict[str, List[int]], wearers: Dict[int, set]) -> list:
+    """One replacement per native component-binding table among ``assets`` (nothing if unused).
+    ``wearers`` collects which costumes of the game spawn each component."""
     made = []
     for a in assets:
         try:
@@ -471,6 +477,9 @@ def _binding_reps(fs, assets, od: DTP, bound: list, n_before: int, objects: Dict
             continue
         shaped.setdefault(drm, []).append(a.res_id)
         stock = binding_rows(d, arr)
+        for _row, _name, costume, ids in stock:
+            for i in ids:
+                wearers.setdefault(i, set()).add(costume)
         expect, added = _add_binding_rows(fs, d, stock, od, bound, objects, lines, drm)
         if not added:                                     # no row for these donors: leave it alone
             continue
@@ -644,6 +653,16 @@ def resolve(fs, mod: str, entry: dict, cat, cache_path: Optional[Path] = None) -
         except (ValueError, TypeError):
             raise OutfitError(f"new outfit {key}: native_variant_selector must be an integer >= 0, got {entry.get('native_variant_selector')!r}")
     sp.native_variant_selector = nvs
+    if entry.get("native_colourways"):
+        comps = donor_components(fs, sp, cache_path)[0] if nc is not None else []
+        keep = set(native_selection(fs, sp, [i for _n, i in comps], {}))
+        try:
+            sp.native_colourways = CW.resolve(
+                fs, entry["native_colourways"], {n.lower(): i for n, i in comps if i in keep}, token,
+                lambda comp: PACKAGE_BASE + _h32(f"avtool-package:{mod}:{key}:{comp}") % 60000,
+                api.MERGED_LABELS + tuple(getattr(fs, "fallback_skip", None) or ()))     # not this mod's installed copy
+        except (CW.ColourwayError, FileNotFoundError) as x:
+            raise OutfitError(f"new outfit {key}: {x}")
     from . import icons as IC
     it = next((i for i in cat.items if i.outfit == base), None)
     paths = [p for _o, p in IC.image_slots(od, base, OUT_REC)]
@@ -661,6 +680,13 @@ def resolve(fs, mod: str, entry: dict, cat, cache_path: Optional[Path] = None) -
         if bad:
             raise OutfitError(f"new outfit {key}: characters not supported in game text yet: {' '.join(map(repr, bad))}")
     return sp
+
+
+def add_aliases(sp: Spec) -> None:
+    """Let the new DRM names of an outfit (mesh, component colourways) resolve to the DRMs they start from."""
+    api.ALIASES[sp.mesh] = sp.base_mesh
+    for cw in sp.native_colourways:
+        api.ALIASES[cw["mesh"]] = cw["base"]
 
 
 def mesh_override(fs, sp: Spec, ov: Optional[modbuild.Override] = None) -> modbuild.Override:
@@ -888,6 +914,7 @@ def add_all(fs, specs: List[Spec], od: DTP, cd: DTP, new_string: Callable[[Optio
         res.lines.append(f"new outfit '{sp.name}' ({sp.mod}/{sp.key}): id {sp.outfit_id:08X}, base {sp.base}, "
                          f"costume #{index}, mesh {sp.mesh}")
     # ---- hero puppets
+    wearers: Dict[int, set] = {}                         # component GameObject id -> the game's costumes using it
     by_hero: Dict[int, List[tuple]] = {}
     for row in placed:
         by_hero.setdefault(od.u32(row[6] + 0x14), []).append(row)
@@ -948,7 +975,7 @@ def add_all(fs, specs: List[Spec], od: DTP, cd: DTP, new_string: Callable[[Optio
                 tries = [[by_id[i] for i in cached if i in by_id]] if cached else []
                 tries.append(cand)       # no cache, or the cached ids did not check out: scan it all
                 for assets in tries:
-                    made = _binding_reps(fs, assets, od, bound, n_before, objects, res.lines, drm, shaped)
+                    made = _binding_reps(fs, assets, od, bound, n_before, objects, res.lines, drm, shaped, wearers)
                     if made:
                         reps += made
                         hits += len(made)
@@ -971,6 +998,14 @@ def add_all(fs, specs: List[Spec], od: DTP, cd: DTP, new_string: Callable[[Optio
             if shaped:
                 _save_bindings(cache_path, hero_obj, shaped)
         res.lines.append(f"  {len(puppets)} puppet DRM(s) of the hero updated")
+    # ---- own colourways of the components: the component's lists and the hero table's rules
+    try:
+        ovs, cl = CW.merge(fs, [(sp, od.u16s.get(base + 0x114), index)
+                                for (sp, _n, _c, _m, index, _t, base) in placed], wearers)
+    except (CW.ColourwayError, FileNotFoundError) as x:
+        raise OutfitError(str(x))
+    res.overrides += ovs
+    res.lines += cl
     return res
 
 

@@ -494,10 +494,18 @@ def apply(game_dir: Path, fs=None) -> List[str]:
     """Merge the outfit info of the enabled mods and install (or disable) the merged mod."""
     from ..archive.vfs import GameFS
     G = Path(game_dir)
-    conflict_lines = resolve_conflicts(G)
-    fs = fs or GameFS(G, include_mods=True)
+    lines = resolve_conflicts(G)
+    # Always a fresh view: the caller's may hide the mods (Install shared mod) or still hold the index of an archive
+    # that has just been replaced (Build & Install over an installed copy).
+    view = GameFS(G, fs.keys_path if fs else None, names=fs.names if fs else None, include_mods=True)
+    try:
+        return _apply(G, view, lines)
+    finally:
+        view.close()
+
+
+def _apply(G: Path, fs, lines: List[str]) -> List[str]:
     mods = list_mods(G, fs.names)
-    lines = list(conflict_lines)
     gw = gate_warning(G)
     if gw and any(mi.enabled and mi.nfo is not None
                   and (mi.new_outfits or any("charactermesh__" in str(o).lower() for o in mi.overrides))

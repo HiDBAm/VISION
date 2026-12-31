@@ -43,7 +43,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from ..archive.vfs import GameFS, ResourceRef
 from ..formats.model import MODEL
-from . import api, custom, gltf_in, mesh_import, modbuild, texture_import
+from . import api, colourways as CW, custom, gltf_in, mesh_import, modbuild, texture_import
 from . import weapons
 from . import materials as MT
 
@@ -371,7 +371,7 @@ def pack(mod_dir: Path, game_dir: Path, out_dir: Optional[Path] = None, install:
                 sp = NO.resolve(fs, name, ent, cat_, MG.registry(Path(game_dir)) / "hero_puppets.json")
             except NO.OutfitError as x:
                 raise PackError(str(x))
-            api.ALIASES[sp.mesh] = sp.base_mesh
+            NO.add_aliases(sp)
             new_outfits.append(sp)
     lines: List[str] = [f"mod '{name}': {len(targets)} target(s)"]
     lock = IdLock(mod_dir / "ids.lock.json", mod_name=name)
@@ -390,8 +390,9 @@ def pack(mod_dir: Path, game_dir: Path, out_dir: Optional[Path] = None, install:
     lines += _share_materials(targets)
     overrides = []
     weapon_meshes = _weapon_meshes(fs, name, spec.get("new_weapon_meshes") or [])
+    colourways = {cw["mesh"]: cw for sp in new_outfits for cw in sp.native_colourways}
     for drm, t in targets.items():
-        ov, tl = _pack_target(fs, Path(game_dir), drm, t, lock, taken, F)
+        ov, tl = _pack_target(fs, Path(game_dir), drm, t, lock, taken, F, colourway=api._bare(drm) in colourways)
         overrides.append(ov)
         lines += tl
     for sp in weapon_meshes:
@@ -410,6 +411,16 @@ def pack(mod_dir: Path, game_dir: Path, out_dir: Optional[Path] = None, install:
             overrides.append(ov)
         lines.append(f"  new outfit '{sp.name}' ({sp.key}): copy of {sp.base}, mesh {sp.mesh}" +
                      (" with this mod's model" if own else " (the base outfit's model until you give it one)"))
+        for cw in sp.native_colourways:
+            own = next((o for o in overrides if api._bare(o.drm) == cw["mesh"]), None)
+            try:
+                ov = CW.mesh_override(fs, cw, own, _skip(fs))
+            except CW.ColourwayError as x:
+                raise PackError(f"new outfit {sp.key}: {x}")
+            if own is None:
+                overrides.append(ov)
+            lines.append(f"  own colourway of {cw['component']}: {cw['mesh']}, copy of {cw['base']}" +
+                         (" with this mod's materials" if own else " (unchanged until \"targets\" has an entry for it)"))
         if sp.icon:
             tex_ids = [lock.get(5, f"icon_{sp.key}_{k}", taken[5] | {i for (t_, i) in taken_global if t_ == 5})
                        for k in range(len(sp.icons))]
@@ -652,10 +663,18 @@ def _weapon_meshes(fs: GameFS, mod: str, entries: list) -> list:
     return out
 
 
-def _pack_target(fs: GameFS, game_dir: Path, drm: str, t: dict, lock: IdLock, taken: Dict[int, Set[int]], F):
+def _pack_target(fs: GameFS, game_dir: Path, drm: str, t: dict, lock: IdLock, taken: Dict[int, Set[int]], F,
+                 colourway: bool = False):
+    """``colourway``: ``drm`` is a new outfit's own colourway of a native component (see colourways.py)."""
     lines = [f"== {drm}"]
     e = _active(fs, drm)
     m = fs.manifest(e)
+    if colourway:
+        try:
+            CW.check_target(drm, t)
+            shown = CW.materials(fs, m, e.name)
+        except CW.ColourwayError as x:
+            raise PackError(str(x))
     have = {(i.res_type, i.res_id) for i in m.ids}
     scenes = []
     if t.get("model"):
@@ -739,6 +758,8 @@ def _pack_target(fs: GameFS, game_dir: Path, drm: str, t: dict, lock: IdLock, ta
         if any(t.get(k) for k in ("model", "face_edit", "face_replace", "part_slots", "materials", "add_materials")):
             raise PackError(f"{drm} has no character model ({x})")
         asset, n_slots, hid, material_ids = None, None, None, []
+    if colourway:
+        material_ids = shown                     # what it shows, not the model header all colourways share
     header_extra: List[int] = []
     model_data: Optional[bytes] = None
     if scenes:
@@ -893,7 +914,10 @@ def _pack_target(fs: GameFS, game_dir: Path, drm: str, t: dict, lock: IdLock, ta
     for k in swaps:
         if k not in material_ids and k not in header_extra:
             raise PackError(f"\"materials\": {k} is not a material of this outfit's model header")
-    if header_extra or swaps:
+    if colourway and swaps:
+        reps.append(CW.swap_materials(fs, m, e.name, swaps))
+        lines.append(f"  colourway materials swapped: {', '.join(f'{a}->{b}' for a, b in swaps.items())}")
+    elif header_extra or swaps:
         reps.append(api.header_replacement(fs, m, e.name, hid, header_extra, retarget=swaps or None))
         lines.append(f"  model header {hid}: +{len(header_extra)} material slot(s)" +
                      (f", swapped {', '.join(f'{a}->{b}' for a, b in swaps.items())}" if swaps else ""))

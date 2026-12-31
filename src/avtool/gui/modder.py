@@ -2705,13 +2705,19 @@ class ModWorkshop(QMainWindow):
 
     def new_outfit_mesh(self, no: dict) -> Optional[str]:
         """The mesh DRM name of a new outfit (known once resolved; resolving reads the game)."""
-        r = getattr(self, "_no_resolved", {}).get((self.spec.get("name"), no.get("key"), no.get("base")))
+        r = getattr(self, "_no_resolved", {}).get(self._outfit_id(no))
         return r.mesh if r else None
 
+    def _outfit_id(self, no: dict) -> tuple:
+        """What a new outfit's resolved names depend on."""
+        own = no.get("native_colourways")
+        return (self.spec.get("name"), no.get("key"), no.get("base"),
+                json.dumps([own, no.get("native_components")], sort_keys=True) if own else None)
+
     def resolve_new_outfit(self, no: dict, then: Callable):
-        from ..modding import api, manager as MG, newoutfits as NO
+        from ..modding import manager as MG, newoutfits as NO
         self.__dict__.setdefault("_no_resolved", {})
-        k = (self.spec.get("name"), no.get("key"), no.get("base"))
+        k = self._outfit_id(no)
         if k in self._no_resolved:
             then(self._no_resolved[k]); return
         mod = self.spec.get("name") or "mod"
@@ -2721,7 +2727,7 @@ class ModWorkshop(QMainWindow):
                 return NO.resolve(self.fs, mod, no, cat, MG.registry(gd) / "hero_puppets.json")
             def done(sp):
                 self._no_resolved[k] = sp
-                api.ALIASES[sp.mesh] = sp.base_mesh
+                NO.add_aliases(sp)
                 then(sp)
             self.run(work, on_result=done, busy="finding the hero's costume files (the first time per hero takes a minute)")
         self.load_catalog(go)
