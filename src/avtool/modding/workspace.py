@@ -48,7 +48,7 @@ class Workspace:
 
     def assets(self, drm: str):
         if drm not in self._assets:
-            e = api.active_entry(self.fs, drm)
+            e = api.active_entry(self.fs, drm, api.not_from(self.fs))
             m = self.fs.manifest(e)
             self._assets[drm] = (e, m, {(a.res_type, a.res_id): a for a in self.fs.assets(m, e.name)})
         return self._assets[drm]
@@ -86,6 +86,12 @@ class Workspace:
         e, m, A = self.assets(drm)
         asset, n_slots, hid = api.find_model(self.fs, m, e.name)
         mats = list(api.find_model.material_ids or [])
+        from . import colourways as CW
+        if CW.has_own_list(self.fs, m, e.name, drm):      # a component's colourway: what it shows, not the shared header
+            mats = CW.slot_materials(self.fs, m, e.name, mats)
+        swaps = CW.look_swaps(self.fs, drm, mats, api.not_from(self.fs))      # a new outfit that starts from a colourway
+        mats = [swaps.get(x, x) for x in mats]
+        search = list(search) + ([CW.LOOKS[api._bare(drm)]] if swaps else [])
         o = Outfit(drm, e.name, asset.res_id, hid, mats)
         n = Nesh.parse(asset.parts[0].load())
         for mi, me in enumerate(n.meshes):

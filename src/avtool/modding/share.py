@@ -397,7 +397,16 @@ def install(game_dir: Path, src: Path, fs=None) -> List[str]:
             nfo_file.write_text(f"_mod.{name} bap 0 package 12 chunk 0 version 8 required 1 bigfile 1 dlcindex 12 mount 0 unmount 1\ncustom mod:{name}\n")
         have_archive = tiger_file.is_file()
         if have_archive:
-            pkg = modbuild.pick_package(G, name)
+            from . import api
+            from ..archive.tiger import TigerSet
+            from ..archive.vfs import GameFS
+            s = TigerSet(nfo_file, None)
+            hashes = [int(h) for h in s.records["hash"]]
+            s.close()
+            look = fs or GameFS(G, include_mods=False)
+            pkg = modbuild.pick_package(G, name, api.supplier_index(look, hashes, name))
+            if fs is None:
+                look.close_fallback_mods()
             rl = _Relinker(G, name, rec.get("uses_mods") or {})
             lines += modbuild.renumber(tiger_file, T / "_renumbered", pkg, name, G, relink=rl)[2]
             if rl.missing:
@@ -405,7 +414,6 @@ def install(game_dir: Path, src: Path, fs=None) -> List[str]:
             if rl.done:
                 lines.append(rl.summary())
             from .packager import installed_new_ids
-            from ..archive.tiger import TigerSet
             from ..archive import cdrm
             from ..archive.drm import Manifest
             theirs = installed_new_ids(G, name)

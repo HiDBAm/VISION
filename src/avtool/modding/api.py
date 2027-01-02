@@ -5,7 +5,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from ..archive.vfs import GameFS
 from ..formats.model import MODEL, ModelHeader, is_model_header
@@ -61,6 +61,12 @@ def vanilla_entry(fs: GameFS, drm: str):
 MERGED_LABELS = ("avtool_outfit_info", "_mod.avtool_outfit_info", "avtool_weapons", "_mod.avtool_weapons")
 
 
+def not_from(fs: GameFS) -> tuple:
+    """Archives a mod's files never start from: VISION's merged ones and the mod's own installed copy, whose name
+    is in ``fs.fallback_skip``."""
+    return MERGED_LABELS + tuple(getattr(fs, "fallback_skip", None) or ())
+
+
 def active_entry(fs: GameFS, drm: str, exclude_labels=MERGED_LABELS):
     """The winning active entry for DRM across mounted archives, skipping any specified sets
     (e.g. avtool_outfit_info itself so a rebuild never stacks on itself), or falling back to vanilla."""
@@ -81,6 +87,33 @@ def active_entry(fs: GameFS, drm: str, exclude_labels=MERGED_LABELS):
         if e is None:
             raise x
         return e
+
+
+def mod_suppliers(fs: GameFS, h: int, skip_mod: str) -> Tuple[list, list]:
+    """The enabled mods that supply a file no shipped archive has (Spider-Man's, only in ps4_spiderman), as
+    (mods it comes from, mods that only change it).  The second kind still links into another mod's archive.
+    Both empty: a shipped archive has the file."""
+    sets = {s.dlcindex: s for s in [*fs.search_order(), *(fs.fallback_mod_sets() if hasattr(fs, "fallback_mod_sets") else ())]}
+    have = {d: s for d, s in sets.items() if len(s.rows_for_hash(h))}
+    if any(d < modbuild.FIRST_MOD_DLCINDEX for d in have):
+        return [], []
+    have = {d: s for d, s in have.items() if s.label.removeprefix("_mod.") not in (skip_mod, *MERGED_LABELS)}
+    origins, changers = [], []
+    for d, s in have.items():
+        try:
+            links = {loc.archive for loc in fs.manifest(fs.resolve(h, only_set=s.label)).locs}
+        except Exception:                                 # not a DRM: nothing to go by
+            links = set()
+        (changers if links & (set(have) - {d}) else origins).append(s)
+    return (origins, changers) if origins else (changers, [])
+
+
+def supplier_index(fs: GameFS, hashes, skip_mod: str) -> int:
+    """The highest dlcindex among the mods these files come from (see ``mod_suppliers``); 0 = none.  The engine takes
+    a file from the archive with the highest index, so a mod that replaces such a file must come after the mod it is
+    from, or its change never shows.  Mods that only change the same file do not count: two of them would push each
+    other up with every build."""
+    return max((s.dlcindex for h in hashes for s in mod_suppliers(fs, h, skip_mod)[0]), default=0)
 
 
 def mod_fallback_entry(fs: GameFS, drm: str, exclude_labels=()):

@@ -174,10 +174,11 @@ def used_dlcindices(game_dir: Path | str) -> Dict[int, str]:
     return out
 
 
-def pick_package(game_dir: Path, mod_name: str) -> int:
+def pick_package(game_dir: Path, mod_name: str, above: int = 0) -> int:
     """Rebuilding a mod keeps its index; otherwise the LOWEST free index >= 12 (mods 12-15 are
     proven in-game; staying low avoids any fixed-size table the engine might index by it).
-    The merged outfit mod (avtool_outfit_info) is always placed above all active/installed mods."""
+    The merged outfit mod (avtool_outfit_info) is always placed above all active/installed mods.
+    ``above``: the index must be higher than this one (``api.supplier_index``)."""
     used = used_dlcindices(game_dir)
     ours = ("bigfile._mod.avtool_outfit_info.", "bigfile._mod.avtool_weapons.")
     if mod_name == "avtool_weapons":
@@ -203,17 +204,17 @@ def pick_package(game_dir: Path, mod_name: str) -> int:
         return FIRST_MOD_DLCINDEX
 
     for k, nm in used.items():
-        if nm.startswith(f"bigfile._mod.{mod_name}.") and k >= FIRST_MOD_DLCINDEX:
+        if nm.startswith(f"bigfile._mod.{mod_name}.") and k >= max(FIRST_MOD_DLCINDEX, above + 1):
             return k
     for p in sorted(Path(game_dir).glob(f"bigfile._mod.{mod_name}.000.000.nfo.disabled")):   # keep a disabled mod's index
         m = re.search(r"\bdlcindex (\d+)", p.read_text(errors="replace"))
-        if m and int(m.group(1)) not in used:
+        if m and int(m.group(1)) not in used and int(m.group(1)) > above:
             return int(m.group(1))
     for p in sorted(Path(game_dir).glob("bigfile._mod.*.nfo.disabled")):      # ... and never reuse another's
         m = re.search(r"\bdlcindex (\d+)", p.read_text(errors="replace"))
         if m:
             used.setdefault(int(m.group(1)), p.name)
-    k = FIRST_MOD_DLCINDEX
+    k = max(FIRST_MOD_DLCINDEX, above + 1)
     while k in used:
         k += 1
     return k

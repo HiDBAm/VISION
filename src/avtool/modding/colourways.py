@@ -1,13 +1,18 @@
-"""Own colourways for a new outfit's native components (hoodies, capes, hair ...).
+"""Colourways (variants) of native components: hoodies, capes, hair ...
 
+    "new_components": [{"key": "purple_hoodie", "name": "Purple hoodie", "component": "dbi_spiderman_wrestler_cloth",
+                        "base": "charactermesh__dbi_spiderman_wrestler_cloth__default__body__body__version_02"}],
     "new_outfits": [{"key": "purple", "base": "SpiderMan_06_Wrestler",
                      "native_components": {"include": ["*"]},
-                     "native_colourways": {"dbi_spiderman_wrestler_cloth":
-                         "charactermesh__dbi_spiderman_wrestler_cloth__default__body__body__version_02"}}]
+                     "native_colourways": {"dbi_spiderman_wrestler_cloth": "purple_hoodie",
+                         "dbi_spiderman_wrestler_shorts":
+                             "charactermesh__dbi_spiderman_wrestler_shorts__default__body__body__version_02"}}]
 
-Each value is the colourway DRM to start from (the component's default one works too).  The mod's archive
-gets a copy of it under a new name with a root DTP id of its own; a ``targets`` entry for that new name
-(the build log prints it) changes its textures and materials.
+``new_components`` adds colourways: each is a copy of ``base`` under a DRM name and root DTP id of its own, and a
+``targets`` entry for that name (the build log prints it) changes its textures and materials.
+``native_colourways`` says what each component of a new outfit wears: the key of a new component of the same mod, or
+the DRM name of one of the game's own colourways, which is used as it is.  Not listed: what the outfit it starts from
+wears.
 
 Which colourways a component has, and which outfit wears which, is stored in files that every mod shares,
 so no mod ships them: the mod manager merges the declarations of all enabled mods into its own archive.
@@ -30,6 +35,9 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..formats.dtp import DTP
 from . import api, custom, modbuild
+
+# mesh DRM of a new outfit -> the colourway DRM whose materials it starts with (newoutfits.add_aliases)
+LOOKS: Dict[str, str] = {}
 
 DTP_TYPE, MATERIAL = 7, 10
 HERO_DRM, HERO_DTP = "globalplayablecharacterdata", 1133877
@@ -156,6 +164,18 @@ class Component:
             known += have
         raise ColourwayError(f"native component '{self.name}' has no colourway '{want}'; it has: {', '.join(known)}")
 
+    def index(self, drm: str) -> Tuple[int, int]:
+        """(costume, colourway index) of a look the component has; -1 is the costume's default look."""
+        c, want = self.find(drm), _bare(drm)
+        return c, next((k for k, x in enumerate(self.colourways(c)) if x[1] == want), -1)
+
+    def look_at(self, costume: int, index: int) -> Optional[str]:
+        """DRM name of a (costume, colourway index), as the game's rules give it; None: no such costume."""
+        if not 0 <= costume < len(self.meshes):
+            return None
+        have = self.colourways(costume)
+        return have[index][1] if 0 <= index < len(have) else self.default(costume)
+
     def add(self, costume: int, root_id: int, drm: str) -> int:
         """Append a colourway; returns its index (what a rule's component colourway refers to)."""
         have = self.colourways(costume)
@@ -198,6 +218,38 @@ def _grow(d: DTP, ptr_loc: int, count_loc: int, element: bytes) -> int:
     return dst + size * n
 
 
+def _shipped(fs, drm: str, exclude: Iterable[str]) -> bool:
+    """False for the few looks a component's table names but no archive has (dbi_hulk_zealous_necklace ...)."""
+    try:
+        return api.active_entry(fs, drm, exclude_labels=tuple(exclude)) is not None
+    except FileNotFoundError:
+        return False
+
+
+def choices(fs, component: str, obj: Optional[int] = None, exclude: Iterable[str] = api.MERGED_LABELS,
+            worn: Dict[Tuple[int, int], List[str]] = {}) -> List[Tuple[str, str, List[str]]]:
+    """[(label, DRM, worn by)]: every look of ``component``.  Empty: the game cannot show it in other colours.
+
+    ``obj``: its GameObject id; then also empty when a new colourway of it would be refused (see ``merge``).
+    ``worn``: outfit names per (costume, colourway index) of the component (newoutfits.component_looks)."""
+    try:
+        c = Component(fs, component, exclude)
+        if obj is not None and len(c.meshes) > 1:
+            rules = HeroRules(fs)
+            if not any(obj in rules.entries(rec) for rec in set(rules.hero.values())):
+                return []
+        out = []
+        for k in range(len(c.meshes)):
+            default = c.default(k)
+            part = default.split("__")[2] if len(c.meshes) > 1 and default.count("__") > 2 else ""
+            for i, (label, drm) in enumerate([("Default", default)] + [(x[2] or x[1], x[1]) for x in c.colourways(k)]):
+                if drm not in (x[1] for x in out) and _shipped(fs, drm, exclude):
+                    out.append((f"{part}: {label}" if part else label, drm, list(worn.get((k, i - 1), ()))))
+        return out
+    except (ColourwayError, FileNotFoundError):
+        return []
+
+
 # ------------------------------------------------------------------------------ declaration
 def mesh_name(base: str, component: str, token: str, tag: str) -> str:
     """Name of the new colourway DRM: ``base`` with the outfit's token in place of the costume part."""
@@ -211,25 +263,66 @@ def mesh_name(base: str, component: str, token: str, tag: str) -> str:
     return name
 
 
-def resolve(fs, declared, inherited: Dict[str, int], token: str, new_id: Callable[[str], int],
+def new_component(mod: str, entry: dict, new_id: Callable[[str], int]) -> dict:
+    """One ``new_components`` entry -> {key, component, base, mesh, package_id}.  Reads no game file."""
+    key = re.sub(r"[^a-z0-9]+", "_", str(entry.get("key") or "").lower()).strip("_")
+    comp, base = _bare(str(entry.get("component") or "")), _bare(str(entry.get("base") or ""))
+    if not key or not comp or not base:
+        raise ColourwayError("new_components: every entry needs key, component and base")
+    pid = new_id(key)
+    return {"key": key, "component": comp, "base": base, "package_id": pid,
+            "mesh": mesh_name(base, comp, f"{mod}_{key}", f"{pid:x}")}
+
+
+def resolve_new(fs, mod: str, declared, new_id: Callable[[str], int],
+                exclude: Iterable[str] = api.MERGED_LABELS) -> List[dict]:
+    """The mod's ``new_components``, checked against the game's tables."""
+    if not isinstance(declared, list) or not all(isinstance(x, dict) for x in declared):
+        raise ColourwayError("new_components must be a list of objects")
+    out = []
+    for entry in declared:
+        nc = new_component(mod, entry, new_id)
+        for x in out:
+            if x["key"] == nc["key"] or x["package_id"] == nc["package_id"]:
+                raise ColourwayError(f"new_components: '{x['key']}' and '{nc['key']}' have the same "
+                                     f"{'key' if x['key'] == nc['key'] else 'id'}; give one another key")
+        try:
+            Component(fs, nc["component"], exclude).find(nc["base"])
+        except ColourwayError as x:
+            raise ColourwayError(f"new component '{nc['key']}': {x}")
+        out.append(nc)
+    return out
+
+
+def resolve(fs, declared, inherited: Dict[str, int], new: Iterable[dict] = (),
             exclude: Iterable[str] = api.MERGED_LABELS) -> List[dict]:
     """``native_colourways`` of one outfit -> [{component, object, base, mesh, package_id}].
 
-    ``inherited``: the components the outfit spawns, DRM name -> GameObject id."""
+    ``inherited``: the components the outfit spawns, DRM name -> GameObject id; ``new``: the mod's new components.
+    One of the game's own colourways has no ``mesh`` and ``package_id`` 0."""
     if not isinstance(declared, dict):
-        raise ColourwayError("native_colourways must be an object: component name -> colourway DRM to start from")
+        raise ColourwayError("native_colourways must be an object: component name -> key of a new component, or the "
+                             "DRM name of one of the game's colourways")
     out = []
-    for comp, base in declared.items():
-        comp, base = _bare(str(comp)), _bare(str(base or ""))
+    for comp, want in declared.items():
+        comp, want = _bare(str(comp)), str(want or "").strip()
         if any(x["component"] == comp for x in out):
             raise ColourwayError(f"native_colourways lists '{comp}' twice")
         if comp not in inherited:
             raise ColourwayError(f"native_colourways: '{comp}' is not one of the outfit's native_components "
                                  f"({', '.join(sorted(inherited)) or 'it has none; set native_components first'})")
-        Component(fs, comp, exclude).find(base)
-        pid = new_id(comp)
-        out.append({"component": comp, "object": inherited[comp], "base": base,
-                    "mesh": mesh_name(base, comp, token, f"{pid:x}"), "package_id": pid})
+        own = next((x for x in new if x["key"] == want.lower()), None)
+        if own is not None:
+            if own["component"] != comp:
+                raise ColourwayError(f"native_colourways: new component '{want}' is a colourway of "
+                                     f"'{own['component']}', not of '{comp}'")
+            row = {k: own[k] for k in ("base", "mesh", "package_id")}
+        elif _bare(want).startswith("charactermesh__"):
+            Component(fs, comp, exclude).find(want)
+            row = {"base": _bare(want), "mesh": "", "package_id": 0}
+        else:
+            raise ColourwayError(f"native_colourways: '{comp}': the mod has no new component '{want}'")
+        out.append({"component": comp, "object": inherited[comp], **row})
     return out
 
 
@@ -266,6 +359,40 @@ def materials(fs, manifest, owner: str) -> List[int]:
     return [r or b for b, r in zip(base, repl)]
 
 
+def slot_materials(fs, manifest, owner: str, header: Iterable[int]) -> List[int]:
+    """What a colourway shows in each slot of its model, whose header lists the materials ``header``.  By id: some
+    colourways list more or fewer materials than the header."""
+    _i, d = _root(fs, manifest, owner)
+    _at, base, repl = _material_lists(d)
+    shows = {b: r or b for b, r in zip(base, repl)}
+    return [shows.get(h, h) for h in header]
+
+
+def has_own_list(fs, manifest, owner: str, drm: str) -> bool:
+    """Whether ``drm`` (``owner``: its name in the archive) is a colourway, other than the default, of a component
+    or an outfit.  What it shows is then changed in its root resource: an edit of the model header's list, which all
+    colourways share under one id, would not show.  The default looks are edited in the header, like any model."""
+    bare = _bare(api.ALIASES.get(_bare(drm), drm))
+    if not bare.startswith("charactermesh__") or bare.startswith("charactermesh__wp_") or bare.endswith("__default"):
+        return False
+    try:
+        _i, d = _root(fs, manifest, owner)
+        _at, _base, repl = _material_lists(d)
+        return bare.startswith("charactermesh__dbi_") or any(repl)      # an outfit's own list, if it uses it
+    except (ColourwayError, StopIteration, ValueError, KeyError, struct.error, IndexError):
+        return False
+
+
+def look_swaps(fs, drm: str, header: Iterable[int], exclude: Iterable[str] = api.MERGED_LABELS) -> Dict[int, int]:
+    """{material of the model header: what the new outfit ``drm`` shows instead}, when it starts from a colourway."""
+    look = LOOKS.get(_bare(drm))
+    if not look:
+        return {}
+    e = api.active_entry(fs, look, exclude_labels=tuple(exclude))
+    header = list(header)
+    return {h: s for h, s in zip(header, slot_materials(fs, fs.manifest(e), e.name, header)) if h != s}
+
+
 def swap_materials(fs, manifest, owner: str, swaps: Dict[int, int]) -> modbuild.Replacement:
     """The colourway's root with ``swaps`` (shown material -> new one) in its replacement list.
 
@@ -290,14 +417,14 @@ def swap_materials(fs, manifest, owner: str, swaps: Dict[int, int]) -> modbuild.
 
 
 def check_target(drm: str, t: dict) -> None:
-    """A colourway shares the component's model, so its target can only change textures and materials."""
+    """A new colourway shares its model with the game's, so its target can only change textures and materials."""
     bad = [k for k in ("model", "face_edit", "face_replace", "part_slots", "add_materials") if t.get(k)]
     for r in t.get("replace") or []:
         if str(r.get("type")) not in ("texture", "5") or str(r.get("file", "")).lower().endswith(".matexture"):
             bad.append(f"replace {r.get('type')} {r.get('id')}")
     if bad:
-        raise ColourwayError(f"{drm} is a native component's colourway: it can change textures and materials only, "
-                             f"not {', '.join(bad)} (the model is shared with the component's other colourways)")
+        raise ColourwayError(f"{drm} is a new colourway: it can change textures and materials only, "
+                             f"not {', '.join(bad)} (the model is shared with the other colourways)")
 
 
 def mesh_override(fs, cw: dict, ov: Optional[modbuild.Override] = None,
@@ -424,13 +551,15 @@ def merge(fs, outfits: List[tuple], wearers: Dict[int, Set[int]]) -> Tuple[List[
     ``outfits``: [(spec, hero object id, costume index)] of all new outfits; ``wearers``: component object id ->
     the costume indices of the game's outfits that spawn it."""
     jobs: Dict[str, list] = {}
-    roots: Dict[int, str] = {}
+    roots: Dict[int, Tuple[str, str]] = {}              # root id -> (who uses it, DRM name)
+    for sp, _h, _i in outfits:
+        roots[sp.package_id] = f"new outfit {sp.mod}/{sp.key}", sp.mesh
     for sp, hero_obj, index in outfits:
         for cw in sp.native_colourways or []:
-            who = f"{sp.mod}/{sp.key} {cw['component']}"
-            if cw["package_id"] in roots:
-                raise ColourwayError(f"the colourways of {who} and {roots[cw['package_id']]} have the same id")
-            roots[cw["package_id"]] = who
+            who, mesh = f"{sp.mod}/{sp.key} {cw['component']}", cw.get("mesh")
+            if mesh and roots.setdefault(cw["package_id"], (who, mesh))[1] != mesh:
+                raise ColourwayError(f"{who} and {roots[cw['package_id']][0]} have the same id; give the new component "
+                                     f"another key")
             jobs.setdefault(cw["component"], []).append((sp, hero_obj, index, cw))
     if not jobs:
         return [], []
@@ -440,7 +569,7 @@ def merge(fs, outfits: List[tuple], wearers: Dict[int, Set[int]]) -> Tuple[List[
         comp = Component(fs, name)
         hero_obj, obj = rows[0][1], rows[0][3]["object"]
         if any(r[1] != hero_obj for r in rows):
-            raise ColourwayError(f"native component '{name}' is recoloured for two different heroes")
+            raise ColourwayError(f"native component '{name}' is dressed for two different heroes")
         rec = rules.hero.get(hero_obj)
         ent = rules.entries(rec).get(obj) if rec is not None else None
         costumes = sorted(wearers.get(obj, ()))
@@ -456,15 +585,23 @@ def merge(fs, outfits: List[tuple], wearers: Dict[int, Set[int]]) -> Tuple[List[
             P = rules.d.ptrs
             expect += [(hero_obj, obj, c, v, rules.pick(ent, c, v, P)) for c in range(64) for v in range(-1, 24)
                        if c not in {r[2] for r in rows}]
-        new = []
+        new, added = [], {}
         for sp, _h, index, cw in rows:
-            costume = comp.find(cw["base"])
-            slot = comp.add(costume, cw["package_id"], cw["mesh"])
+            mesh = cw.get("mesh") or cw["base"]
+            if not cw.get("mesh"):
+                costume, slot = comp.index(mesh)          # one of the game's own
+            elif mesh in added:
+                costume, slot = added[mesh]               # two outfits share a new component
+            else:
+                costume = comp.find(cw["base"])
+                slot = comp.add(costume, cw["package_id"], mesh)
+                added[mesh] = costume, slot
             new.append((index, (costume, slot)))
             expect += [(hero_obj, obj, index, v, (costume, slot)) for v in (-1, 0, 5)]
-            lines.append(f"  {name}: colourway {slot} for costume #{index} ({sp.mod}/{sp.key}), {cw['mesh']}")
+            lines.append(f"  {name}: colourway {slot} for costume #{index} ({sp.mod}/{sp.key}), {mesh}")
         rules.add(hero_obj, obj, new, keep)
-        overrides.append(comp.override())
+        if added:
+            overrides.append(comp.override())
     ov = rules.override()
     _check(rules, ov.replacements[0].payload, expect)
     return overrides + [ov], lines

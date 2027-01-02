@@ -18,8 +18,11 @@ Proven in-game 2026-10-21 (see the project notes "new outfit slots"):
   name and by its root DTP id ("mesh package", how the wardrobe tells outfits apart);
 * removing the mod while the outfit is equipped falls back to the hero's default outfit.
 
+``base_colourway`` (a key from the base outfit's colourway records, ``spiderman_wrestler_V2``) starts from that look
+instead of the default one: the new mesh shows its materials and the components wear what they wear with it.
+
 ``native_components`` picks which of the base outfit's separate objects (hoodie, cape, hair) the outfit keeps;
-``native_colourways`` gives those objects colours of their own (colourways.py).
+``native_colourways`` picks the colourway each of them wears: the game's or a new component (colourways.py).
 
 Ids are stable (derived from mod name + key) because saves store the outfit id.
 """
@@ -27,6 +30,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 import struct
 from dataclasses import asdict, dataclass, field
@@ -38,6 +42,8 @@ from ..formats import locstr
 from ..formats.dtp import DTP
 from ..formats.reloc import SLOT_ORDER
 from . import api, catalog as CAT, colourways as CW, custom, modbuild
+
+log = logging.getLogger(__name__)
 
 OUTFIT_ROOT = 0x13CA0
 OUT_REC, CW_REC, CAT_NODE, COST_REC, APP_REC = 0x160, 0xC0, 0x1F8, 0x18, 0x38
@@ -73,8 +79,10 @@ class Spec:
     # exactly as builds before 2026-11-06 did.
     native_components: Optional[dict] = None
     native_variant_selector: Optional[int] = None
-    # own colourways of inherited components: [{component, object, base, mesh, package_id}] (see colourways.py)
+    # colourways the inherited components wear: [{component, object, base, mesh, package_id}] (see colourways.py)
     native_colourways: List[dict] = field(default_factory=list)
+    base_colourway: str = ""     # key of the base's colourway record it starts from; "" = the default look
+    look: str = ""               # a new outfit that starts from a colourway: that colourway's charactermesh DRM
 
     def record(self) -> dict:
         return asdict(self)
@@ -159,6 +167,97 @@ def _appearance(d: DTP, n_expect: int, hero_obj: int):
                 all(d.cstr(P.get(arr + APP_REC * i + 0x30)) for i in range(n_expect)):
             return arr
     return None
+
+
+def colourway_records(od: DTP, rec: int) -> List[Tuple[int, str, int]]:
+    """[(record offset, key, index or -1)] of an outfit record's colourways; the first is its default look."""
+    arr = od.ptrs.get(rec + 0x130)
+    out = []
+    for k in range(od.u32(rec + 0x138) if arr is not None else 0):
+        o = arr + CW_REC * k
+        v = od.u32(o + 0xC)
+        out.append((o, od.cstr(od.ptrs.get(o)) or "", -1 if v == 0xFFFFFFFF else v))
+    return out
+
+
+def _body(d: DTP, arr: int, costume: int, kind: str):
+    """Where a costume's body colourways are listed.  "costume" table: the mesh record; "appearance" table: (entry,
+    part object).  Every outfit of the game has one part with one mesh."""
+    P = d.ptrs
+    if kind == "costume":
+        ent = arr + COST_REC * costume
+        parts = P.get(ent)
+        if parts is None or d.u32(ent + 8) != 1 or d.u32(parts + 8) != 1 or P.get(parts) is None:
+            raise OutfitError(f"costume #{costume}: body parts not understood")
+        return P[parts]
+    ent = arr + APP_REC * costume
+    parts = P.get(ent + 0x10)
+    obj = P.get(parts + 8) if parts is not None and d.u32(ent + 0x18) == 1 else None
+    if obj is None:
+        raise OutfitError(f"costume #{costume}: body parts not understood")
+    return ent, obj
+
+
+def _body_names(d: DTP, arr: int, costume: int, kind: str):
+    """"costume": [(DRM, colourway name)]; "appearance": ([(name, number)], [the entry's numbers])."""
+    P, at = d.ptrs, _body(d, arr, costume, kind)
+    if kind == "costume":
+        n, rows = d.u32(at + 0x18), P.get(at + 0x10)
+        return [(d.cstr(P.get(rows + 24 * k + 8)) or "", d.cstr(P.get(rows + 24 * k + 16)) or "") for k in range(n)]
+    (ent, obj), S = at, d.u16s
+    rows, nums = P.get(obj + 0x10), P.get(ent)
+    return ([(d.cstr(P.get(rows + 16 * k)) or "", S.get(rows + 16 * k + 8)) for k in range(d.u32(obj + 0x18))],
+            [S.get(nums + 2 * k) for k in range(d.u32(ent + 8))])
+
+
+def _puppet_bodies(fs, drm: str, n: int, hero_obj: int, cache_path: Optional[Path]) -> Dict[str, tuple]:
+    """{"costume": (table, array), "appearance": ...} of one puppet DRM."""
+    e = api.active_entry(fs, drm)
+    known, out = set(puppet_tables(cache_path, hero_obj, drm) or []), {}
+    for a in fs.assets(fs.manifest(e), e.name):
+        if a.res_type != CAT.DTP or not a.parts[0].ref_size or (known and a.res_id not in known):
+            continue
+        try:
+            d = DTP(a.parts[0].load())
+        except Exception:
+            continue
+        for kind, arr in (("costume", _costume(d, n)), ("appearance", _appearance(d, n, hero_obj))):
+            if arr is not None:
+                out.setdefault(kind, (d, arr))
+    return out
+
+
+def body_looks(fs, od: DTP, base: int, cache_path: Optional[Path] = None) -> List[str]:
+    """The charactermesh DRM of each of the outfit's colourway records."""
+    hero_obj, costume = od.u16s.get(base + 0x114), od.u32(base + 0x118)
+    n = game_costume_count(od, od.u32(base + 0x14))
+    for drm in find_puppets(fs, od, base, cache_path):
+        got = _puppet_bodies(fs, drm, n, hero_obj, cache_path)
+        if len(got) < 2:
+            continue
+        meshes = _body_names(*got["costume"], costume, "costume")
+        names, nums = _body_names(*got["appearance"], costume, "appearance")
+        place = [num for _n, num in names]
+        out = []
+        for _o, key, v in colourway_records(od, base):
+            if v >= 0 and (v >= len(nums) or nums[v] not in place or place.index(nums[v]) >= len(meshes)):
+                raise OutfitError(f"colorway '{key}' is not in the body lists of {drm}")
+            d, arr = got["costume"]
+            out.append(meshes[place.index(nums[v])][0] if v >= 0 else
+                       d.cstr(d.ptrs[_body(d, arr, costume, "costume") + 8]))
+        return [x.replace("/", "\\").split("\\")[-1].lower().removesuffix(".drm") for x in out]
+    raise OutfitError(f"{od.cstr(od.ptrs[base])}: no puppet lists the outfit's colorways")
+
+
+def start_look(od: DTP, base: int, sp: Spec) -> int:
+    """Position, in the base's colourway records, of the look a spec starts from."""
+    if not sp.base_colourway:
+        return 0
+    recs = colourway_records(od, base)
+    k = next((k for k, x in enumerate(recs) if x[1].lower() == sp.base_colourway.lower()), None)
+    if k is None:
+        raise OutfitError(f"{sp.base} has no colorway '{sp.base_colourway}'; it has: {', '.join(x[1] for x in recs)}")
+    return k
 
 
 def game_costume_count(od: DTP, hero: int) -> int:
@@ -369,8 +468,9 @@ def binding_rows(d: DTP, arr: int) -> List[tuple]:
 
 def object_id(fs, name: str) -> int:
     """GameObject id of an object definition (``dbi_*`` DRM) by its stable name."""
-    e = fs.resolve(name)
-    if e is None:
+    try:
+        e = api.active_entry(fs, name, api.not_from(fs))
+    except FileNotFoundError:
         raise OutfitError(f"native component '{name}': the game has no object definition of that name")
     ids = [a.res_id for a in fs.assets(fs.manifest(e), e.name) if a.res_type == OBJECT_TYPE]
     if len(ids) != 1:
@@ -534,20 +634,56 @@ def component_names(fs) -> Dict[int, str]:
     names = sorted({n.split("\\")[-1][:-4] for n in fs.names.names.values()
                     if n.split("\\")[-1].lower().startswith("dbi_") and n.lower().endswith(".drm")})
     for nm in names:
-        e = fs.resolve(nm)
-        if e is None:
+        try:
+            # not from the merged archive: every install rewrites it, and an open Workshop still has its old index
+            e = api.active_entry(fs, nm, api.not_from(fs))
+        except FileNotFoundError:
             continue
         try:
             for a in fs.assets(fs.manifest(e), e.name):
                 if a.res_type == OBJECT_TYPE:
                     out.setdefault(a.res_id, nm)
-        except Exception:
-            continue
+        except Exception as x:
+            log.warning("native component %s could not be read: %s", nm, x)
     try:
         fs._avtool_object_names = out
     except Exception:
         pass
     return out
+
+
+def _donor_rows(fs, od: DTP, base: int, cache_path: Optional[Path] = None) -> List[tuple]:
+    """``binding_rows`` of the first puppet table that binds something to the donor costume ([]: none does)."""
+    donor = od.u32(base + 0x118)
+    hero_obj = od.u16s.get(base + 0x114)
+    n = game_costume_count(od, od.u32(base + 0x14))
+    for drm in find_puppets(fs, od, base, cache_path):
+        for known in (True, False):                       # the tables named in the cache first, then all of them
+            for rows in _binding_tables(fs, drm, n, puppet_bindings(cache_path, hero_obj, drm) if known else None):
+                if any(row[2] == donor for row in rows):
+                    return rows
+    return []
+
+
+def _binding_tables(fs, drm: str, n: int, only: Optional[List[int]]) -> List[List[tuple]]:
+    """``binding_rows`` of each binding table of a puppet (``only``: of these DTP ids; None: looks at every DTP).
+    Kept on the GameFS: looking at every DTP takes seconds, and an outfit without components needs it each time."""
+    memo = fs.__dict__.setdefault("_avtool_binding_tables", {})
+    key = drm, n, None if only is None else tuple(only)
+    if key not in memo:
+        e, out = api.active_entry(fs, drm), []
+        for a in fs.assets(fs.manifest(e), e.name):
+            if a.res_type != CAT.DTP or not a.parts[0].ref_size or (only is not None and a.res_id not in only):
+                continue
+            try:
+                d = DTP(a.parts[0].load())
+            except Exception:
+                continue
+            arr = _binding(d, n)
+            if arr is not None:
+                out.append(binding_rows(d, arr))
+        memo[key] = out
+    return memo[key]
 
 
 def donor_components(fs, sp: Spec, cache_path: Optional[Path] = None) -> Tuple[List[Tuple[str, int]], Optional[int]]:
@@ -560,40 +696,96 @@ def donor_components(fs, sp: Spec, cache_path: Optional[Path] = None) -> Tuple[L
     od, _m = outfit_table(fs)
     base = find_base(od, None, sp.base)
     donor = od.u32(base + 0x118)
-    hero_obj = od.u16s.get(base + 0x114)
-    n = game_costume_count(od, od.u32(base + 0x14))
-    names: Optional[Dict[int, str]] = None
-    for drm in find_puppets(fs, od, base, cache_path):
-        e = api.active_entry(fs, drm)
-        cand = [a for a in fs.assets(fs.manifest(e), e.name)
-                if a.res_type == CAT.DTP and a.parts[0].ref_size]
-        cached = puppet_bindings(cache_path, hero_obj, drm)
-        by_id = {a.res_id: a for a in cand}
-        tries = [[by_id[i] for i in cached if i in by_id]] if cached else []
-        tries.append(cand)
-        for assets in tries:
-            for a in assets:
-                try:
-                    d = DTP(a.parts[0].load())
-                except Exception:
-                    continue
-                arr = _binding(d, n)
-                if arr is None:
-                    continue
-                at = [row for row in binding_rows(d, arr) if row[2] == donor]
-                if at:
-                    costume_rows = [r for r in at if not (r[1] or "").lower().startswith(("artifact_", "emote_", "prop_", "cin_"))]
-                    pick = costume_rows if costume_rows else at
-                    ids = []
-                    for r in pick:
-                        for obj_id in r[3]:
-                            if obj_id not in ids:
-                                ids.append(obj_id)
-                    names = names if names is not None else component_names(fs)
-                    return [(names.get(i, f"object {i}"), i) for i in ids], donor
-            if not cached:
-                break
-    return [], donor
+    at = [row for row in _donor_rows(fs, od, base, cache_path) if row[2] == donor]
+    costume_rows = [r for r in at if not (r[1] or "").lower().startswith(("artifact_", "emote_", "prop_", "cin_"))]
+    ids = list(dict.fromkeys(i for r in costume_rows or at for i in r[3]))
+    names = component_names(fs) if ids else {}
+    return [(names.get(i, f"object {i}"), i) for i in ids], donor
+
+
+def _owner(od: DTP, base: int, sp: Spec) -> Tuple[int, int]:
+    """(costume, colourway) whose components a new outfit gets when it picks none itself."""
+    if not sp.base_colourway:
+        return 0xFFFF, -1                                 # a costume no rule knows
+    return od.u32(base + 0x118), colourway_records(od, base)[start_look(od, base, sp)][2]
+
+
+def _start_components(fs, od: DTP, base: int, sp: Spec, comps: List[Tuple[str, int]]) -> List[dict]:
+    """``native_colourways`` rows for the components the mod says nothing about: what they wear with the look
+    the spec starts from."""
+    rules = CW.HeroRules(fs)
+    rec = rules.hero.get(od.u16s.get(base + 0x114))
+    entries = rules.entries(rec) if rec is not None else {}
+    c, v = _owner(od, base, sp)
+    out = []
+    for name, obj in comps:
+        if str(name).startswith("object ") or not CW.choices(fs, name, obj, api.not_from(fs)):
+            continue                                      # no colourways: the game shows its only look
+        at = rules.pick(entries[obj], c, v) if obj in entries else (0, v)
+        drm = CW.Component(fs, name, api.not_from(fs)).look_at(*at)
+        if drm:
+            out.append({"component": name.lower(), "object": obj, "base": drm, "mesh": "", "package_id": 0})
+    return out
+
+
+def base_outfits(cat) -> List[Tuple[str, str, str, List[Tuple[str, str]]]]:
+    """[(key, hero, name on the outfit's card, [(colourway key, name)])] of the outfits with a card, by key."""
+    od = DTP(bytes(cat.outfits.payload))
+    P, S = od.ptrs, od.u16s
+    titles = {it.name_id: it.name for it in cat.items if it.name}
+    hero_of = {it.outfit: it.hero for it in cat.items if it.kind == "PlayerOutfit" and it.outfit is not None}
+    out = []
+    for o in records(od):
+        key = od.cstr(P.get(o))
+        if o not in hero_of or not key:
+            continue
+        arr, n = P.get(o + 0x130), od.u32(o + 0x138)
+        looks = [(od.cstr(P.get(arr + CW_REC * k)) or "", titles.get(S.get(arr + CW_REC * k + 0x10), ""))
+                 for k in range(n if arr is not None else 0)]
+        out.append((key, hero_of[o], titles.get(S.get(o + 0x18)) or (looks[0][1] if looks else ""), looks))
+    return sorted(out)
+
+
+def component_looks(fs, cat, sp: Spec, comps: List[Tuple[str, int]], cache_path: Optional[Path] = None) -> Dict[str, tuple]:
+    """Per component of a donor outfit: (``colourways.choices`` with the names of the outfits that wear each look,
+    DRM name of the look a new outfit gets when it picks none).  No looks: it cannot be recoloured."""
+    od, _m = outfit_table(fs)
+    base = find_base(od, None, sp.base)
+    hero, rec = od.u32(base + 0x14), None
+    spawns = {}                                           # costume -> component objects
+    for _r, _n, costume, ids in _donor_rows(fs, od, base, cache_path):
+        spawns.setdefault(costume, set()).update(ids)
+    titles = {it.name_id: it.name for it in cat.items if it.name}
+    cards = []                                            # (costume, colourway index, name) of the hero's outfits
+    for o in records(od):
+        arr = od.ptrs.get(o + 0x130)
+        for k in range(od.u32(o + 0x138) if arr is not None and od.u32(o + 0x14) == hero else 0):
+            v, title = od.u32(arr + CW_REC * k + 0xC), titles.get(od.u16s.get(arr + CW_REC * k + 0x10))
+            if title:
+                cards.append((od.u32(o + 0x118), -1 if v == 0xFFFFFFFF else v, title))
+    try:
+        rules = CW.HeroRules(fs)
+        rec = rules.hero.get(od.u16s.get(base + 0x114))
+        entries = rules.entries(rec) if rec is not None else {}
+    except CW.ColourwayError:
+        rules, entries = None, {}
+    out = {}
+    for name, obj in comps:
+        if str(name).startswith("object "):
+            continue
+        wear = lambda c, v, ent=entries.get(obj): rules.pick(ent, c, v) if ent is not None else (0, v)
+        worn: Dict[Tuple[int, int], List[str]] = {}
+        for c, v, title in cards:
+            if obj in spawns.get(c, ()):
+                who = worn.setdefault(wear(c, v), [])
+                if title not in who:
+                    who.append(title)
+        looks = CW.choices(fs, name, obj, api.not_from(fs), worn)
+        default = None
+        if looks:
+            default = CW.Component(fs, name, api.not_from(fs)).look_at(*wear(*_owner(od, base, sp)))
+        out[name] = looks, default
+    return out
 
 
 def base_mesh(fs, puppet: str, od: DTP, base: int, cache_path: Optional[Path] = None) -> Tuple[str, int]:
@@ -621,7 +813,24 @@ def base_mesh(fs, puppet: str, od: DTP, base: int, cache_path: Optional[Path] = 
 
 
 # ------------------------------------------------------------------------------ resolving
-def resolve(fs, mod: str, entry: dict, cat, cache_path: Optional[Path] = None) -> Spec:
+def component_id(mod: str) -> Callable[[str], int]:
+    """Root DTP id of the mod's new component with a given key."""
+    return lambda key: PACKAGE_BASE + _h32(f"avtool-component:{mod}:{key}") % 60000
+
+
+def new_components(fs, mod: str, declared) -> List[dict]:
+    """``new_components`` of a mod.json, resolved; their new DRM names resolve to the looks they start from."""
+    try:
+        out = CW.resolve_new(fs, _sanitize(mod), declared or [], component_id(mod), api.not_from(fs))
+    except (CW.ColourwayError, FileNotFoundError) as x:
+        raise OutfitError(str(x))
+    for nc in out:
+        api.ALIASES[nc["mesh"]] = nc["base"]
+    return out
+
+
+def resolve(fs, mod: str, entry: dict, cat, cache_path: Optional[Path] = None, components: List[dict] = ()) -> Spec:
+    """``components``: the mod's resolved new_components (see ``new_components``)."""
     key = _sanitize(str(entry.get("key", "")))
     if not key:
         raise OutfitError("new outfit without a key")
@@ -629,6 +838,11 @@ def resolve(fs, mod: str, entry: dict, cat, cache_path: Optional[Path] = None) -
     base = find_base(od, cat, str(entry.get("base", "")))
     puppets = find_puppets(fs, od, base, cache_path)
     bmesh, _pkg = base_mesh(fs, puppets[0], od, base, cache_path)
+    start = Spec(mod, key, od.cstr(od.ptrs[base]), base_colourway=str(entry.get("base_colourway") or ""))
+    at = start_look(od, base, start)
+    look = body_looks(fs, od, base, cache_path)[at] if at else ""
+    if look and not CW._shipped(fs, look, api.not_from(fs)):
+        raise OutfitError(f"new outfit {key}: the game has no file for the colorway '{start.base_colourway}' ({look})")
     mm = re.match(r"charactermesh__(.+?)__(.+?)__(.+)$", bmesh)
     if not mm:
         raise OutfitError(f"base mesh name not understood: {bmesh}")
@@ -637,7 +851,8 @@ def resolve(fs, mod: str, entry: dict, cat, cache_path: Optional[Path] = None) -
     sp = Spec(mod, key, od.cstr(od.ptrs[base]), str(entry.get("name") or key), str(entry.get("description") or ""),
               None, hero, token, f"charactermesh__{hero}__{token}__{rest}", bmesh,
               PACKAGE_BASE + _h32(f"avtool-package:{mod}:{key}") % 60000,
-              _h32(f"avtool-outfit:{mod}:{key}") | 0x80000000)
+              _h32(f"avtool-outfit:{mod}:{key}") | 0x80000000,
+              base_colourway=colourway_records(od, base)[at][1] if at else "", look=look)
     if entry.get("rarity") not in (None, ""):
         sp.rarity = CAT.rarity_value(entry["rarity"])
     nc = entry.get("native_components")
@@ -653,19 +868,23 @@ def resolve(fs, mod: str, entry: dict, cat, cache_path: Optional[Path] = None) -
         except (ValueError, TypeError):
             raise OutfitError(f"new outfit {key}: native_variant_selector must be an integer >= 0, got {entry.get('native_variant_selector')!r}")
     sp.native_variant_selector = nvs
-    if entry.get("native_colourways"):
+    if entry.get("native_colourways") or at:
         comps = donor_components(fs, sp, cache_path)[0] if nc is not None else []
         keep = set(native_selection(fs, sp, [i for _n, i in comps], {}))
         try:
             sp.native_colourways = CW.resolve(
-                fs, entry["native_colourways"], {n.lower(): i for n, i in comps if i in keep}, token,
-                lambda comp: PACKAGE_BASE + _h32(f"avtool-package:{mod}:{key}:{comp}") % 60000,
-                api.MERGED_LABELS + tuple(getattr(fs, "fallback_skip", None) or ()))     # not this mod's installed copy
+                fs, entry.get("native_colourways") or {}, {n.lower(): i for n, i in comps if i in keep}, components,
+                api.not_from(fs))
+            if at:
+                said = {x["component"] for x in sp.native_colourways}
+                sp.native_colourways += [x for x in _start_components(fs, od, base, sp, [c for c in comps if c[1] in keep])
+                                         if x["component"] not in said]
         except (CW.ColourwayError, FileNotFoundError) as x:
             raise OutfitError(f"new outfit {key}: {x}")
     from . import icons as IC
-    it = next((i for i in cat.items if i.outfit == base), None)
-    paths = [p for _o, p in IC.image_slots(od, base, OUT_REC)]
+    crec = colourway_records(od, base)[at][0] if at else None
+    it = next((i for i in cat.items if (i.colourway == crec if at else i.outfit == base)), None)
+    paths = [p for _o, p in (IC.image_slots(od, crec, CW_REC) if at else IC.image_slots(od, base, OUT_REC))]
     if it is not None:
         paths += [p for _o, p in IC.image_slots(cat.table, it.offset, CAT_NODE)]
     sq, tall = IC.square_and_tall(paths)
@@ -683,10 +902,12 @@ def resolve(fs, mod: str, entry: dict, cat, cache_path: Optional[Path] = None) -
 
 
 def add_aliases(sp: Spec) -> None:
-    """Let the new DRM names of an outfit (mesh, component colourways) resolve to the DRMs they start from."""
+    """Let the new DRM name of an outfit resolve to the DRM it starts from."""
     api.ALIASES[sp.mesh] = sp.base_mesh
-    for cw in sp.native_colourways:
-        api.ALIASES[cw["mesh"]] = cw["base"]
+    if sp.look:
+        CW.LOOKS[sp.mesh] = sp.look
+    else:
+        CW.LOOKS.pop(sp.mesh, None)
 
 
 def mesh_override(fs, sp: Spec, ov: Optional[modbuild.Override] = None) -> modbuild.Override:
@@ -820,6 +1041,17 @@ def _set_icons(d: DTP, rec: int, size: int, sp: Spec) -> None:
                 d.set_id(loc - 8, sp.icon_ids[k])
 
 
+def _look_icons(fs, od: DTP, rec: int, cw: int) -> None:
+    """Give an outfit record the images of the colourway record ``cw``: the copied one shows the default look's."""
+    from . import icons as IC
+    for (to, _old), (at, path) in zip(IC.image_slots(od, rec, OUT_REC), IC.image_slots(od, cw, CW_REC)):
+        res = od.ids.get(at - 8)
+        if res is None or not CW._shipped(fs, IC.drm_of(path), api.not_from(fs)):
+            continue                                      # a missing image crashes the wardrobe
+        od.set_ptr(to, od.add_string(path))
+        od.set_id(to - 8, res)
+
+
 def icon_overrides(fs, sp: Spec, image: Path, tex_ids: List[int], work: Path) -> List[modbuild.Override]:
     from . import icons as IC
     return [IC.new_image_drm(fs, b, n, image, t, d, work, f"{sp.key}_{k}")
@@ -844,11 +1076,13 @@ def add_all(fs, specs: List[Spec], od: DTP, cd: DTP, new_string: Callable[[Optio
     recs = records(od)
     ids = {od.u32(o + 8) for o in recs}
     cnt, carr = cd.u32(0), cd.ptrs[8]
-    cat_by_master = {}
+    cat_by_master, cat_by_look = {}, {}
     for i in range(cnt):
         o = carr + CAT_NODE * i
         if cd.u32(o + 0x134) == 2:
             cat_by_master.setdefault(cd.u32(o + 0x1B4), o)
+            # +0x1B8: 1 = a colourway's card, then +0x1BC = its position in the outfit's colourway records
+            cat_by_look.setdefault((cd.u32(o + 0x1B4), cd.u32(o + 0x1BC) if cd.u32(o + 0x1B8) else 0), o)
     max_idx = max(cd.u32(carr + CAT_NODE * i + 0xC) for i in range(cnt))
     # ---- outfit records (one grow of the array per spec: small table)
     hero_next: Dict[int, int] = {}
@@ -859,6 +1093,7 @@ def add_all(fs, specs: List[Spec], od: DTP, cd: DTP, new_string: Callable[[Optio
             raise OutfitError(f"new outfit {sp.mod}/{sp.key}: outfit id {sp.outfit_id:08X} already in use")
         base = next(o for o in records(od) if od.cstr(od.ptrs.get(o)) == sp.base)
         bidx = (base - od.ptrs[OUTFIT_ROOT]) // OUT_REC
+        at = start_look(od, base, sp)
         hero = od.u32(base + 0x14)
         if hero not in hero_next:
             hero_next[hero] = 1 + max(od.u32(o + 0x118) for o in records(od) if od.u32(o + 0x14) == hero)
@@ -868,7 +1103,7 @@ def add_all(fs, specs: List[Spec], od: DTP, cd: DTP, new_string: Callable[[Optio
         od.set_ptr(new + 0, od.add_string(f"avtool_{sp.token}"))
         od.set_u32(new + 8, sp.outfit_id)
         od.set_u32(new + 0x118, index)
-        cw = od.clone(od.ptrs[new + 0x130], CW_REC)
+        cw = od.clone(od.ptrs[new + 0x130] + CW_REC * at, CW_REC)
         od.set_ptr(cw + 0, od.add_string(f"avtool_{sp.token}_default"))
         od.set_u32(cw + 8, _h32(f"avtool-colourway:{sp.mod}:{sp.key}"))
         selector = sp.native_variant_selector
@@ -876,8 +1111,10 @@ def add_all(fs, specs: List[Spec], od: DTP, cd: DTP, new_string: Callable[[Optio
         od.set_ptr(new + 0x130, cw)
         od.set_u32(new + 0x138, 1)
         ids.add(sp.outfit_id)
+        if at:
+            _look_icons(fs, od, new, cw)
         _set_icons(od, new, OUT_REC, sp); _set_icons(od, cw, CW_REC, sp)
-        node_tpl = cat_by_master.get(bidx)
+        node_tpl = (cat_by_look.get((bidx, at)) if at else None) or cat_by_master.get(bidx)    # some looks have no card
         if node_tpl is None:
             raise OutfitError(f"no catalog entry for the base outfit {sp.base}")
         # names now: the record must be finished before the next grow copies the array again
@@ -905,6 +1142,8 @@ def add_all(fs, specs: List[Spec], od: DTP, cd: DTP, new_string: Callable[[Optio
         cd.set_u32(node + 0x10, _h32(f"avtool-item:{sp.mod}:{sp.key}"))
         cd.set_u32(node + 0x1B4, master_index)
         cd.set_u32(node + 0x1B8, 0)
+        if sp.base_colourway:
+            cd.set_u32(node + 0x1BC, 0xFFFFFFFF)          # the copied card was a colourway's
         if sp.rarity is not None:
             cd.body[node + 7] = sp.rarity
         _set_icons(cd, node, CAT_NODE, sp)
@@ -998,7 +1237,7 @@ def add_all(fs, specs: List[Spec], od: DTP, cd: DTP, new_string: Callable[[Optio
             if shaped:
                 _save_bindings(cache_path, hero_obj, shaped)
         res.lines.append(f"  {len(puppets)} puppet DRM(s) of the hero updated")
-    # ---- own colourways of the components: the component's lists and the hero table's rules
+    # ---- colourways of the components: the component's lists and the hero table's rules
     try:
         ovs, cl = CW.merge(fs, [(sp, od.u16s.get(base + 0x114), index)
                                 for (sp, _n, _c, _m, index, _t, base) in placed], wearers)

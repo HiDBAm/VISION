@@ -147,7 +147,8 @@ def build_spec(ws, search: List[str], material_id: int, params: Optional[dict] =
     """Returns an ``accurate_render.MaterialSpec`` for ``material_id`` (raises on failure).
 
     params:        {"c5.xyz": [..], "pass4.c2.x": 0.3, "<named parameter>": [..]}
-    tex_overrides: {"<slot name>": "/path/to/image.png" | <game texture id>}  (slot names from material-info)
+    tex_overrides: {"<slot name>": "/path/to/image.png" | <game texture id>}  (slot names from material-info;
+                   a texture id as the name means every slot holding that texture, as in mod.json)
     """
     from ..gui.accurate_render import MaterialSpec, TexData
 
@@ -201,9 +202,10 @@ def build_spec(ws, search: List[str], material_id: int, params: Optional[dict] =
             srgb_of[t.shader_slot] = got[1]
 
     if tex_overrides and pinfo is not None:
-        for name, src in tex_overrides.items():
+        for name, src in sorted(tex_overrides.items(), key=lambda kv: not str(kv[0]).isdigit()):   # names win over ids
+            by_id = str(name).isdigit()
             for s in pinfo.slots:
-                if name not in (s.name, s.shader_name, s.specific_role):
+                if (str(s.texture_id) != str(name)) if by_id else (name not in (s.name, s.shader_name, s.specific_role)):
                     continue
                 try:
                     if isinstance(src, int):                       # another texture of the game
@@ -212,6 +214,8 @@ def build_spec(ws, search: List[str], material_id: int, params: Optional[dict] =
                             break
                         textures[s.slot] = TexData(got[0], srgb_of.get(s.slot, got[1]))
                         notes.append(f"override {name} -> slot {s.slot}: game texture {src}")
+                        if by_id:
+                            continue
                         break
                     px = load_override_image(src)
                 except Exception as e:
@@ -222,7 +226,8 @@ def build_spec(ws, search: List[str], material_id: int, params: Optional[dict] =
                     px = np.repeat(px, 4, axis=2); px[..., 3] = 255
                 textures[s.slot] = TexData(px, srgb)
                 notes.append(f"override {name} -> slot {s.slot}: {src} {px.shape} srgb={srgb} range={int(px.min())}..{int(px.max())}")
-                break
+                if not by_id:
+                    break
 
     # eyes (and similar): the deferred pass writes a constant colour; the real colour map is bound only in the
     # light-listed forward pass (outfit.color).  Keep it as an override texture (slot 99) for the renderer.

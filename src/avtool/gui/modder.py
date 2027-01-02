@@ -23,9 +23,9 @@ import sys
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QSettings, QSize, Qt, QThreadPool
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QSettings, QSize, Qt, QThreadPool, QTimer
 from PySide6.QtGui import QAction, QBrush, QColor, QFont, QIcon, QImage, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
                                QLineEdit, QListView, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
                                QPlainTextEdit, QPushButton, QRadioButton, QSplitter, QStackedWidget, QTableWidget,
@@ -770,6 +770,7 @@ class ModWorkshop(QMainWindow):
             self.fs = GameFS(self.game_dir, include_mods=True)
         from ..modding.workspace import Workspace
         self.ws = Workspace(self.fs)
+        self._skip_own_copy()
         return True
 
     def run(self, fn, *args, on_result=None, busy: str = "", **kw):
@@ -792,10 +793,11 @@ class ModWorkshop(QMainWindow):
         return self.spec["targets"].setdefault(drm, {}) if drm else {}
 
     def search_drms(self, drm: str) -> List[str]:
-        """Where this outfit's materials/textures can come from: the outfit, its "search" list and
-        the outfits its glTF files were exported from."""
+        """Where this outfit's materials/textures can come from: the outfit, the colorway a new one starts from,
+        its "search" list and the outfits its glTF files were exported from."""
+        from ..modding import api, colourways as CW
         t = self.spec["targets"].get(drm, {})
-        out = [drm] + list(t.get("search", []))
+        out = [drm] + [x for x in (CW.LOOKS.get(api._bare(drm)),) if x] + list(t.get("search", []))
         md = t.get("model") or {}
         from ..modding.gltf_in import source_drms
         for f in [md.get("glb", "")] + list(md.get("also", [])):
@@ -864,6 +866,7 @@ class ModWorkshop(QMainWindow):
         lv.addWidget(self.tree)
         for text, fn in (("New outfit...", self.add_new_outfit),
                          ("New weapon...", self.add_new_weapon),
+                         ("New component...", self.add_new_component),
                          ("Create or Replace Asset...", self.add_replace_asset_or_file),
                          ("Remove", self.remove_asset)):
             b = QPushButton(text); b.clicked.connect(fn); lv.addWidget(b)
@@ -876,6 +879,7 @@ class ModWorkshop(QMainWindow):
         self.stack.addWidget(self._outfit_panel())
         self.stack.addWidget(self._newoutfit_panel())
         self.stack.addWidget(self._file_panel())
+        self.stack.addWidget(self._component_panel())
         top.addWidget(self.stack)
         self.char_preview = CharacterPreviewPanel()
         self.char_preview.closeRequested.connect(self.toggle_3d_preview)
@@ -910,8 +914,13 @@ class ModWorkshop(QMainWindow):
         if not drm:
             if self.sel and self.sel.get("drm"):
                 drm = self.sel.get("drm")
+            elif self.cur_component() is not None:
+                drm = self.component_mesh(self.cur_component())
+            elif self.cur_new_outfit() is not None:
+                drm = self.new_outfit_mesh(self.cur_new_outfit())
             # If selected outfit target has no model or if previewing a new outfit, find the target with the model
-            if not drm or (drm in self.spec.get("targets", {}) and not self.spec["targets"][drm].get("model")):
+            if not drm or (drm not in self._my_drms() and not self._wearers(drm) and drm in self.spec.get("targets", {})
+                           and not self.spec["targets"][drm].get("model")):
                 for td, tv in self.spec.get("targets", {}).items():
                     if tv.get("model"):
                         drm = td
@@ -932,12 +941,15 @@ class ModWorkshop(QMainWindow):
                 # Prefer target that has a model replacement
                 drm = next((td for td in targets if self.spec["targets"][td].get("model")), targets[0])
 
+        worn = self._wearers(drm)            # a component: shown on the outfit that wears it
+        if worn:
+            drm = self.new_outfit_mesh(worn[0]) or drm
         if not drm:
             return
 
         t = self.tspec(drm)
         new_mats = {x["name"]: x for x in t.get("new_materials", [])}
-        edit_mats = t.get("edit_materials", {})
+        edit_mats = {str(x["id"]): x for x in t.get("edit_materials", [])}
 
         # 2. Check for glTF / GLB model replacement
         glb_spec = (t.get("model") or {}).get("glb")
@@ -976,11 +988,20 @@ class ModWorkshop(QMainWindow):
         active_scene = getattr(self.char_preview.viewport, "_scene", None)
         if active_scene is None:
             return
+        if getattr(self, "_current_3d_drm", None) == drm and getattr(self, "_comp_sig", None) != self._components_sig(drm):
+            self._load_components(drm)       # same model, other components or colours
 
         vp = self.char_preview.viewport
         search_list = [drm] + list(self.search_drms(drm))
 
-        def apply_material_to_slot(slot_idx, cur_mat, fallback_mat_id=None, extra=None):
+        def swapped(tgt, mid):
+            """(the mod's edit or None, material id) of what a target shows for the game's material ``mid``."""
+            to = {str(k): v for k, v in (tgt.get("materials") or {}).items()}.get(str(mid), mid)
+            if isinstance(to, str) and not to.isdigit():
+                return next((x for x in tgt.get("new_materials", []) if x.get("name") == to), None), mid
+            return next((x for x in tgt.get("edit_materials", []) if str(x["id"]) == str(to)), None), int(to)
+
+        def apply_material_to_slot(slot_idx, cur_mat, fallback_mat_id=None, extra=None, tgt=t):
             """Give one slot the material's real shaders, constants and textures (plus the mod's edits)."""
             copy_of = cur_mat.get("copy_of") if isinstance(cur_mat, dict) else fallback_mat_id
             shader_mat_id = copy_of if copy_of else fallback_mat_id
@@ -989,10 +1010,16 @@ class ModWorkshop(QMainWindow):
                 return
             try:
                 ov = {}
+                for r in tgt.get("replace", []):          # replaced textures: wherever the old one is used
+                    rp = self.abs_path(r.get("file", "")) if str(r.get("type")) in ("texture", "5") else None
+                    if rp and rp.is_file() and rp.suffix.lower() != ".matexture":
+                        ov[str(r.get("id"))] = str(rp)
                 if isinstance(cur_mat, dict):
                     for tk, tv in (cur_mat.get("textures") or {}).items():
-                        if isinstance(tv, str):
-                            nt = next((n for n in t.get("new_textures", []) if n.get("name") == tv), None)
+                        if isinstance(tv, str) and tv.isdigit():
+                            ov[tk] = int(tv)
+                        elif isinstance(tv, str):
+                            nt = next((n for n in tgt.get("new_textures", []) if n.get("name") == tv), None)
                             tp = self.abs_path(nt.get("file", "")) if nt else None
                             if tp and tp.is_file():
                                 ov[tk] = str(tp)
@@ -1011,8 +1038,10 @@ class ModWorkshop(QMainWindow):
         comp_refs = {s: m for s, m in all_refs.items() if s >= COMPONENT_SLOT_BASE}
         main_refs = {s: m for s, m in all_refs.items() if s < COMPONENT_SLOT_BASE}
         for slot_id, mid in comp_refs.items():           # native components (hair ...): their own game materials
-            apply_material_to_slot(slot_id, edit_mats.get(str(mid)), mid,
-                                   extra=(getattr(active_scene, "slot_search", {}) or {}).get(slot_id))
+            extra = (getattr(active_scene, "slot_search", {}) or {}).get(slot_id) or []
+            ctgt = self.spec["targets"].get(extra[0], {}) if extra else {}      # the mod's edits of this variant
+            cur, shown = swapped(ctgt, mid)
+            apply_material_to_slot(slot_id, cur, shown, extra=list(extra) + list(ctgt.get("search", [])), tgt=ctgt)
         if main_refs:
             # Model loaded from glTF with slot_materials mapping
             cur_model_mats = (t.get("model") or {}).get("materials", {})
@@ -1039,18 +1068,24 @@ class ModWorkshop(QMainWindow):
             o = self.outfits.get(drm)
             if o and o.materials:
                 for slot_idx, mat_id in enumerate(o.materials):
-                    over_mat_name = t.get("materials", {}).get(str(slot_idx))
-                    cur_mat = new_mats.get(over_mat_name) if over_mat_name else edit_mats.get(str(mat_id))
-                    apply_material_to_slot(slot_idx, cur_mat, mat_id)
+                    apply_material_to_slot(slot_idx, *swapped(t, mat_id))
+
+    def _components_sig(self, drm: str) -> str:
+        """What the components shown with ``drm`` depend on: the preview loads them again when it changes."""
+        no = next((x for x in (self.spec.get("new_outfits") or []) if self.new_outfit_mesh(x) == drm), None)
+        return json.dumps([drm] + ([no.get("native_components"), no.get("native_colourways"), *self._start_id(no)] if no else []))
 
     def _load_components(self, drm: str):
         """Add the outfit's native components (separate game objects such as Kate's long hair) to the 3D preview,
-        as the game shows them with this outfit.  Runs in the background; the preview updates when done."""
+        in the variants the outfit wears.  Runs in the background; the preview updates when done."""
         if self.fs is None or self.ws is None:
             return
-        from ..modding import api, manager as MG, newoutfits as NO
+        from ..modding import api, colourways as CW, manager as MG, newoutfits as NO
         from .viewport3d import merge_components, scene_from_character
+        sig = self._comp_sig = self._components_sig(drm)
         no = next((x for x in (self.spec.get("new_outfits") or []) if self.new_outfit_mesh(x) == drm), None)
+        picked = {CW._bare(str(k)): self._picked_drm(no, k) for k in (no.get("native_colourways") or {})} if no else {}
+        defaults = {CW._bare(str(n)): d for n, (_l, d) in self._looks_of(no).items()} if no else {}
         cache = MG.registry(Path(self.game_dir)) / "hero_puppets.json"
         fs = self.fs
 
@@ -1058,11 +1093,15 @@ class ModWorkshop(QMainWindow):
             out = []
             for name in NO.preview_components(fs, drm, no, cache):
                 try:
-                    e = fs.resolve(name)
+                    look = picked.get(CW._bare(name)) or defaults.get(CW._bare(name)) or \
+                        next((x[1] for x in CW.choices(fs, name, None, api.not_from(fs))), None)
+                    e = api.active_entry(fs, look or name, api.not_from(fs))      # no colour table: all in dbi_*
                     m = fs.manifest(e)
                     asset, _n, _h = api.find_model(fs, m, e.name)
                     mids = list(api.find_model.material_ids or [])
-                    out.append((name, scene_from_character(Nesh.parse(asset.parts[0].load())), mids))
+                    if look:
+                        mids = CW.slot_materials(fs, m, e.name, mids)
+                    out.append((look or name, scene_from_character(Nesh.parse(asset.parts[0].load())), mids))
                 except Exception as x:
                     log.warning("native component %s not shown: %s", name, x)
             return out
@@ -1070,10 +1109,16 @@ class ModWorkshop(QMainWindow):
         def done(comps):
             vp = self.char_preview.viewport
             sc = getattr(vp, "_scene", None)
-            if not comps or sc is None or sc.components or getattr(self, "_current_3d_drm", None) != drm:
+            if sc is None or getattr(self, "_current_3d_drm", None) != drm or self._comp_sig != sig:
                 return
-            vp.swap_scene(merge_components(sc, comps))
-            self.log_line(f"{short(drm)}: preview shows native component(s) {', '.join(n for n, _s, _m in comps)}")
+            if sc.components:                             # replace the ones shown so far
+                sc = self._bare_scene
+            elif not comps:
+                return
+            self._bare_scene = sc
+            vp.swap_scene(merge_components(sc, comps) if comps else sc)
+            self.log_line(f"{short(drm)}: preview shows native component(s) "
+                          f"{', '.join(short(n) for n, _s, _m in comps) or '(none)'}")
             self.update_3d_preview_for_outfit(drm)
         self.run(work, on_result=done)
 
@@ -1108,6 +1153,8 @@ class ModWorkshop(QMainWindow):
                          "Choose an action on the left:\n\n"
                          "  New outfit...             Create an extra costume slot in a hero's wardrobe\n"
                          "                            (own card, own glTF model, submesh materials).\n\n"
+                         "  New component...          A variant of a hoodie, cape or hair piece with your textures;\n"
+                         "                            pick it in an outfit's Native components list.\n\n"
                          "  Create or Replace Asset...  Add an asset or modify an existing one:\n"
                          "                            - Outfit, weapon or prop models (.glb / .gltf)\n"
                          "                            - Audio streams (.mul), voice lines, sound banks\n"
@@ -1734,6 +1781,7 @@ class ModWorkshop(QMainWindow):
         if self.sel["list"] == "new_textures" and self.tex_name.text().strip():
             x["name"] = self.tex_name.text().strip()
         self.fill_texture(); self.refresh_tree(keep=True)
+        self.update_3d_preview_for_outfit()
 
     # ------------------------------------------------------------------ asset list
     def refresh_tree(self, keep: bool = False, select: Optional[dict] = None):
@@ -1741,6 +1789,7 @@ class ModWorkshop(QMainWindow):
         self.tree.blockSignals(True)
         self.tree.clear()
         grp_outfits = QTreeWidgetItem(self.tree, ["New Outfits"])
+        grp_comps = QTreeWidgetItem(self.tree, ["New Components"])
         grp_replaces = QTreeWidgetItem(self.tree, ["Asset & File Replacements"])
         target_item = None
 
@@ -1756,6 +1805,14 @@ class ModWorkshop(QMainWindow):
             if want and want.get("kind") == "newoutfit" and want.get("index") == i:
                 target_item = it
 
+        own = self.own_components()
+        for i, nc in enumerate(self.spec.get("new_components") or []):
+            it = QTreeWidgetItem(grp_comps, [f"'{nc.get('name') or nc.get('key')}' ({nc.get('component', '?')})",
+                                             short(self.component_mesh(nc) or "")])
+            it.setData(0, Qt.UserRole, {"kind": "newcomponent", "drm": None, "list": "new_components", "index": i})
+            if want and want.get("kind") == "newcomponent" and want.get("index") == i:
+                target_item = it
+
         for key, v in (self.spec.get("outfit_info") or {}).items():
             what = ", ".join(f for f in ("name", "description", "obtained", "rarity", "icon") if v.get(f)) or "nothing yet"
             it = QTreeWidgetItem(grp_replaces, [f"Outfit info: {key}", what])
@@ -1765,7 +1822,7 @@ class ModWorkshop(QMainWindow):
                 target_item = it
 
         for drm, t in self.spec["targets"].items():
-            parent_grp = grp_outfits if drm in new_outfit_meshes else grp_replaces
+            parent_grp = grp_comps if drm in own else grp_outfits if drm in new_outfit_meshes else grp_replaces
             def add(text, kind, lst=None, idx=0):
                 nonlocal target_item
                 it = QTreeWidgetItem(parent_grp, [text, short(drm)])
@@ -1801,6 +1858,8 @@ class ModWorkshop(QMainWindow):
 
         grp_outfits.setExpanded(True)
         grp_outfits.setText(0, f"New Outfits ({grp_outfits.childCount()})")
+        grp_comps.setExpanded(True)
+        grp_comps.setText(0, f"New Components ({grp_comps.childCount()})")
         grp_replaces.setExpanded(True)
         grp_replaces.setText(0, f"Asset & File Replacements ({grp_replaces.childCount()})")
         if target_item is not None and keep and not select:
@@ -1825,6 +1884,8 @@ class ModWorkshop(QMainWindow):
             self.stack.setCurrentIndex(4); self.fill_outfit()
         elif d["kind"] == "newoutfit":
             self.stack.setCurrentIndex(5); self.fill_new_outfit()
+        elif d["kind"] == "newcomponent":
+            self.stack.setCurrentIndex(7); self.fill_component()
         elif d["kind"] == "file":
             self.stack.setCurrentIndex(6); self.fill_file()
         elif d["kind"] == "model":
@@ -2197,18 +2258,22 @@ class ModWorkshop(QMainWindow):
 
     def choose_outfit(self, title: str) -> Optional[str]:
         from ..modding.workspace import drm_names
-        mine = [m for m in (self.new_outfit_mesh(no) for no in self.spec.get("new_outfits") or []) if m]
+        mine = self._my_drms()
         return pick_from_list(self, title, "Asset (bold = this mod's new outfits and assets it already changes):",
                               drm_names(self.fs, prefix=None) if self.fs else [], mine + [d for d in self.spec["targets"] if d not in mine])
 
     def _with_outfit(self, title: str, then: Callable):
         drm = self.choose_outfit(title)
-        if drm:
+        if drm and self._may_change_game(drm):
             self.tspec(drm)
             self.ensure_outfit(drm, lambda o: then(drm, o))
 
     def add_model(self):
         def go(drm, o):
+            if drm in self.own_components():
+                QMessageBox.information(self, "Replace model", "This is a new component. It shares its model with the "
+                                        "game's own variants, so only its textures and materials can change.")
+                return
             f, _ = QFileDialog.getOpenFileName(self, f"glTF of the whole model of {short(drm)}", str(self.mod_dir or ""),
                                                "glTF (*.glb *.gltf)")
             if not f:
@@ -2247,16 +2312,17 @@ class ModWorkshop(QMainWindow):
         return int(r.split()[0]) if r else None
 
     def add_edit_material(self):
-        def go(drm, o):
-            mid = self._pick_material(o, "Edit material")
-            if mid is None:
-                return
-            lst = self.tspec(drm).setdefault("edit_materials", [])
-            if not any(int(x["id"]) == mid for x in lst):
-                lst.append({"id": mid, "textures": {}, "params": {}})
-            idx = next(i for i, x in enumerate(lst) if int(x["id"]) == mid)
-            self.refresh_tree(select={"kind": "material", "drm": drm, "list": "edit_materials", "index": idx})
-        self._with_outfit("Edit a material of...", go)
+        self._with_outfit("Edit a material of...", self._edit_material_of)
+
+    def _edit_material_of(self, drm, o):
+        mid = self._pick_material(o, "Edit material")
+        if mid is None:
+            return
+        lst = self.tspec(drm).setdefault("edit_materials", [])
+        if not any(int(x["id"]) == mid for x in lst):
+            lst.append({"id": mid, "textures": {}, "params": {}})
+        idx = next(i for i, x in enumerate(lst) if int(x["id"]) == mid)
+        self.refresh_tree(select={"kind": "material", "drm": drm, "list": "edit_materials", "index": idx})
 
     def _target_outfit_for_new_material(self) -> Optional[str]:
         """Get the outfit to attach a new material to, without asking if unambiguous."""
@@ -2351,18 +2417,19 @@ class ModWorkshop(QMainWindow):
         self._with_outfit("New material for which outfit (the one whose model uses it)?", go)
 
     def add_replace_texture(self):
-        def go(drm, o):
-            dlg = TexturePicker(self, drm, None, [], allow_new=False, title="Texture to replace")
-            if not dlg.exec() or not isinstance(dlg.choice, int):
-                return
-            f, _ = QFileDialog.getOpenFileName(self, f"Image replacing texture {dlg.choice}", str(self.mod_dir or ""),
-                                               "Images (*.png *.tga *.jpg *.jpeg *.dds)")
-            if not f:
-                return
-            lst = self.tspec(drm).setdefault("replace", [])
-            lst.append({"type": "texture", "id": int(dlg.choice), "file": self.rel(f)})
-            self.refresh_tree(select={"kind": "texture", "drm": drm, "list": "replace", "index": len(lst) - 1})
-        self._with_outfit("Replace a texture of...", go)
+        self._with_outfit("Replace a texture of...", self._replace_texture_of)
+
+    def _replace_texture_of(self, drm, o):
+        dlg = TexturePicker(self, drm, None, [], allow_new=False, title="Texture to replace")
+        if not dlg.exec() or not isinstance(dlg.choice, int):
+            return
+        f, _ = QFileDialog.getOpenFileName(self, f"Image replacing texture {dlg.choice}", str(self.mod_dir or ""),
+                                           "Images (*.png *.tga *.jpg *.jpeg *.dds)")
+        if not f:
+            return
+        lst = self.tspec(drm).setdefault("replace", [])
+        lst.append({"type": "texture", "id": int(dlg.choice), "file": self.rel(f)})
+        self.refresh_tree(select={"kind": "texture", "drm": drm, "list": "replace", "index": len(lst) - 1})
 
     def add_new_texture(self):
         def go(drm, o):
@@ -2495,7 +2562,7 @@ class ModWorkshop(QMainWindow):
             self.log_line("open the game folder first")
             return
         drms = list(self.spec.get("targets") or {})
-        drms += [m for m in (self.new_outfit_mesh(no) for no in self.spec.get("new_outfits") or []) if m]
+        drms += self._my_drms()
         dlg = file_replace_dialog(self, self.fs, drms)
         if not dlg.exec() or not dlg.value:
             return
@@ -2530,6 +2597,9 @@ class ModWorkshop(QMainWindow):
                 self.spec.pop("new_outfits", None)
             self.sel = None
             self.refresh_tree()
+            return
+        if s["kind"] == "newcomponent":
+            self._remove_component(s["index"])
             return
         if s["kind"] == "outfit":
             (self.spec.get("outfit_info") or {}).pop(s["list"], None)
@@ -2607,7 +2677,19 @@ class ModWorkshop(QMainWindow):
         self.outfits.clear()
         self._show_mod()
 
+    def _skip_own_copy(self):
+        """Read the game without this mod's installed copy, as the build does: that copy has its changes in it."""
+        if self.fs is None:
+            return
+        skip = {self.spec.get("name")} - {None, ""}
+        if getattr(self.fs, "fallback_skip", None) != skip:
+            self.fs.fallback_skip = skip
+            self.outfits.clear()
+            if self.ws is not None:
+                self.ws._assets.clear()
+
     def _show_mod(self):
+        self._skip_own_copy()
         for no in self.spec.get("new_outfits") or []:
             self.resolve_new_outfit(no, lambda sp: self.refresh_tree(keep=True))
         self.name_edit.setText(self.spec.get("name", ""))
@@ -2631,6 +2713,8 @@ class ModWorkshop(QMainWindow):
         if self.spec.get("new_outfits"):
             clean["new_outfits"] = [{k: v for k, v in no.items() if v not in (None, "", {})}
                                     for no in self.spec["new_outfits"]]
+        if not clean.get("new_components"):
+            clean.pop("new_components", None)
         clean.update({"name": self.spec["name"], "targets": {}})
         oi = {k: {f: x for f, x in v.items() if x not in (None, "") and not f.startswith("_")}
               for k, v in (self.spec.get("outfit_info") or {}).items()}
@@ -2651,15 +2735,15 @@ class ModWorkshop(QMainWindow):
         return True
 
     # ------------------------------------------------------------------ new outfits
+    ABOUT_OUTFIT = ("An extra costume slot for the hero: its own card in the wardrobe and its own model file. "
+                    "It starts as a copy of the base outfit (model, materials, colours). If the mod is "
+                    "removed while it is equipped, the game falls back to the hero's default outfit.")
+
     def _newoutfit_panel(self):
         from ..modding.catalog import RARITY
         w = QWidget(); v = QVBoxLayout(w)
         self.no_title = QLabel(); f = QFont(); f.setBold(True); self.no_title.setFont(f); v.addWidget(self.no_title)
-        lbl_an = QLabel("An extra costume slot for the hero: its own card in the wardrobe and its own model file. "
-                        "It starts as a copy of the base outfit (model, materials, colours). If the mod is "
-                        "removed while it is equipped, the game falls back to the hero's default outfit.")
-        lbl_an.setWordWrap(True)
-        v.addWidget(lbl_an)
+        self.no_about = QLabel(self.ABOUT_OUTFIT); self.no_about.setWordWrap(True); v.addWidget(self.no_about)
         form = QFormLayout()
         self.no_key = QLineEdit(); self.no_key.setReadOnly(True)
         form.addRow("Key (fixed: saves remember it)", self.no_key)
@@ -2669,9 +2753,16 @@ class ModWorkshop(QMainWindow):
         self.no_desc.textChanged.connect(self._new_outfit_changed); form.addRow("Description", self.no_desc)
         self.no_rarity = QComboBox(); self.no_rarity.addItems([KEEP] + list(RARITY))
         self.no_rarity.currentTextChanged.connect(self._new_outfit_changed); form.addRow("Rarity", self.no_rarity)
-        self.no_comp = QListWidget(); self.no_comp.setMaximumHeight(84)
+        self.no_comp = QTableWidget(0, 2); self.no_comp.setFixedHeight(130)
+        self.no_comp.setHorizontalHeaderLabels(["Component", "Variant"])
+        self.no_comp.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.no_comp.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.no_comp.verticalHeader().hide()
+        self.no_comp.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.no_comp.setSelectionMode(QAbstractItemView.SingleSelection)
         self.no_comp.setToolTip("The donor's separate objects (Hulk's torn shirt, a hair piece). Check the ones this "
-                                "outfit keeps; an object that is not listed never spawns with the outfit.")
+                                "outfit keeps; an object that is not listed never spawns with the outfit.\n"
+                                "Variant: one of the game's own, or a new component of this mod (New component...).")
         self.no_comp.itemChanged.connect(self._components_changed)
         form.addRow("Native components", self.no_comp)
         self.no_comp_note = QLabel(); self.no_comp_note.setWordWrap(True)
@@ -2708,13 +2799,78 @@ class ModWorkshop(QMainWindow):
         r = getattr(self, "_no_resolved", {}).get(self._outfit_id(no))
         return r.mesh if r else None
 
+    def own_components(self) -> Dict[str, dict]:
+        """{DRM name: new_components entry} of the mod; their names resolve to the looks they start from."""
+        from ..modding import api, colourways as CW, newoutfits as NO
+        mod, out = self.spec.get("name") or "mod", {}
+        for nc in self.spec.get("new_components") or []:
+            try:
+                r = CW.new_component(NO._sanitize(mod), nc, NO.component_id(mod))
+            except CW.ColourwayError:                     # the build says what is wrong with it
+                continue
+            if api.ALIASES.get(r["mesh"]) != r["base"]:   # new, or the same key started from another look before
+                self.outfits.pop(r["mesh"], None)
+                if self.ws is not None:
+                    self.ws._assets.pop(r["mesh"], None)
+                api.ALIASES[r["mesh"]] = r["base"]
+            out[r["mesh"]] = nc
+        return out
+
+    def component_mesh(self, nc: Optional[dict]) -> Optional[str]:
+        return next((m for m, x in self.own_components().items() if x is nc), None)
+
+    def _picked(self, no: dict, name: str) -> Optional[str]:
+        """What an outfit's native_colourways says for a component: a new component's key or a DRM name."""
+        from ..modding.colourways import _bare
+        return next((str(v) for k, v in (no.get("native_colourways") or {}).items() if _bare(str(k)) == _bare(str(name))),
+                    None)
+
+    def _picked_drm(self, no: dict, name: str) -> Optional[str]:
+        from ..modding.colourways import _bare
+        want = self._picked(no, name)
+        return None if want is None else \
+            next((m for m, nc in self.own_components().items() if nc.get("key") == want), _bare(want))
+
+    def _wearers(self, drm: Optional[str]) -> List[dict]:
+        """The mod's new outfits that wear the component variant ``drm``."""
+        from ..modding.colourways import _bare
+        if not drm or not _bare(drm).startswith("charactermesh__dbi_"):
+            return []
+        return [no for no in self.spec.get("new_outfits") or []
+                if _bare(drm) in [self._picked_drm(no, k) for k in (no.get("native_colourways") or {})]
+                or _bare(drm) in [d for n, (_l, d) in self._looks_of(no).items()
+                                  if self._picked(no, n) is None and self._keeps(no, n)]]
+
+    def _looks_of(self, no: dict) -> dict:
+        """{component: (looks, default look)} of an outfit's base, once read ({} before)."""
+        got = self.__dict__.setdefault("_no_comps", {}).get(self._start_id(no))
+        return got[2] if got else {}
+
+    @staticmethod
+    def _keeps(no: dict, name: str, cid: Optional[int] = None) -> bool:
+        """Whether a new outfit spawns the donor's component (as newoutfits.native_selection decides)."""
+        rule = no.get("native_components") or {}
+        as_list = lambda v: [v] if isinstance(v, str) else list(v or [])
+        inc, exc = as_list(rule.get("include")), as_list(rule.get("exclude"))
+        if not rule or name in exc or (cid is not None and cid in exc):
+            return False                                  # no field = none, exactly as it is built
+        return not inc or "*" in inc or name in inc or (cid is not None and cid in inc)
+
+    def _my_drms(self) -> List[str]:
+        """The DRMs the mod adds: its new outfits' models and its new components."""
+        return [m for m in (self.new_outfit_mesh(no) for no in self.spec.get("new_outfits") or []) if m] + \
+            list(self.own_components())
+
     def _outfit_id(self, no: dict) -> tuple:
         """What a new outfit's resolved names depend on."""
-        own = no.get("native_colourways")
-        return (self.spec.get("name"), no.get("key"), no.get("base"),
-                json.dumps([own, no.get("native_components")], sort_keys=True) if own else None)
+        return (self.spec.get("name"), no.get("key")) + self._start_id(no)
 
-    def resolve_new_outfit(self, no: dict, then: Callable):
+    @staticmethod
+    def _start_id(no: dict) -> tuple:
+        """What a new outfit starts from: the looks of its components depend on it."""
+        return no.get("base"), no.get("base_colourway") or ""
+
+    def resolve_new_outfit(self, no: dict, then: Callable, fail: Optional[Callable] = None):
         from ..modding import manager as MG, newoutfits as NO
         self.__dict__.setdefault("_no_resolved", {})
         k = self._outfit_id(no)
@@ -2724,43 +2880,226 @@ class ModWorkshop(QMainWindow):
         gd = Path(self.game_dir)
         def go(cat):
             def work(worker=None):
-                return NO.resolve(self.fs, mod, no, cat, MG.registry(gd) / "hero_puppets.json")
+                entry = {a: b for a, b in no.items() if a != "native_colourways"}      # only names are needed here
+                return NO.resolve(self.fs, mod, entry, cat, MG.registry(gd) / "hero_puppets.json")
             def done(sp):
                 self._no_resolved[k] = sp
                 NO.add_aliases(sp)
                 then(sp)
-            self.run(work, on_result=done, busy="finding the hero's costume files (the first time per hero takes a minute)")
+            w = self.run(work, on_result=done, busy="finding the hero's costume files (the first time per hero takes a minute)")
+            if fail:
+                w.signals.error.connect(fail)
         self.load_catalog(go)
 
+    # ------------------------------------------------------------------ new components
+    def _component_panel(self):
+        w = QWidget(); v = QVBoxLayout(w)
+        self.nc_title = QLabel(); f = QFont(); f.setBold(True); self.nc_title.setFont(f); v.addWidget(self.nc_title)
+        lbl = QLabel("A variant of one of the game's separate objects (a hoodie, a cape, a hair piece) with textures and "
+                     "materials of its own. It starts as a copy; the game's own variants stay as they are. Its shape is "
+                     "the game's. Change its look with 'Create or Replace Asset...'; it is at the top of the list there.")
+        lbl.setWordWrap(True); v.addWidget(lbl)
+        form = QFormLayout()
+        self.nc_key = QLineEdit(); self.nc_key.setReadOnly(True); form.addRow("Key", self.nc_key)
+        self.nc_comp = QLabel(); form.addRow("Component", self.nc_comp)
+        self.nc_base = QLabel(); self.nc_base.setWordWrap(True); form.addRow("Copy of", self.nc_base)
+        self.nc_name = QLineEdit(); self.nc_name.textEdited.connect(self._component_renamed); form.addRow("Name", self.nc_name)
+        self.nc_mesh = QLineEdit(); self.nc_mesh.setReadOnly(True); form.addRow("Its model file", self.nc_mesh)
+        self.nc_worn = QLabel(); self.nc_worn.setWordWrap(True); form.addRow("Worn by", self.nc_worn)
+        v.addLayout(form)
+        v.addStretch(1)
+        return w
+
+    def cur_component(self) -> Optional[dict]:
+        s = self.sel
+        if not s or s["kind"] != "newcomponent":
+            return None
+        lst = self.spec.get("new_components") or []
+        return lst[s["index"]] if 0 <= s["index"] < len(lst) else None
+
+    def fill_component(self):
+        nc = self.cur_component()
+        if nc is None:
+            return
+        self.nc_title.setText(f"New component: {nc.get('name') or nc.get('key')}")
+        self.nc_key.setText(nc.get("key", "")); self.nc_name.setText(nc.get("name", ""))
+        self.nc_comp.setText(str(nc.get("component", ""))); self.nc_base.setText(short(str(nc.get("base", ""))))
+        self.nc_base.setToolTip(str(nc.get("base", "")))
+        mesh = self.component_mesh(nc)
+        self.nc_mesh.setText(mesh or "(key, component or base missing in mod.json)")
+        worn = [no.get("name") or no.get("key") for no in self._wearers(mesh)]
+        self.nc_worn.setText(", ".join(worn) or "no outfit yet: pick it in a new outfit's Native components list, or it "
+                                                "never shows in the game")
+
+    def _component_renamed(self, text: str):
+        nc = self.cur_component()
+        if nc is not None:
+            nc["name"] = text.strip()
+            self.nc_title.setText(f"New component: {nc['name'] or nc.get('key')}")
+            self.refresh_tree(keep=True)
+
+    def _remove_component(self, index: int):
+        lst = self.spec.get("new_components") or []
+        if not 0 <= index < len(lst):
+            return
+        nc = lst[index]
+        mesh = self.component_mesh(nc)
+        worn = [no for no in self.spec.get("new_outfits") or [] if nc.get("key") in (no.get("native_colourways") or {}).values()]
+        what = [x for x in (f"Worn by {', '.join(str(no.get('name') or no.get('key')) for no in worn)}, which then wears "
+                            f"the game's default variant." if worn else "",
+                            "Its texture and material changes are removed from the mod (your image files stay)."
+                            if self.spec["targets"].get(mesh) else "") if x]
+        if what and QMessageBox.question(self, "Remove component", f"Remove '{nc.get('name') or nc.get('key')}'?\n\n" +
+                                         "\n".join(what)) != QMessageBox.Yes:
+            return
+        for no in worn:
+            no["native_colourways"] = {k: v for k, v in no["native_colourways"].items() if v != nc.get("key")}
+            if not no["native_colourways"]:
+                no.pop("native_colourways")
+        self.spec["targets"].pop(mesh, None)
+        lst.pop(index)
+        if not lst:
+            self.spec.pop("new_components", None)
+        self.sel = None
+        self.refresh_tree()
+        self.update_3d_preview_for_outfit()
+
+    def add_new_component(self):
+        """A new variant of a native component: pick the component and the look to copy, give it a name."""
+        if not self.ensure_mod() or self.fs is None:
+            return
+        from ..modding import newoutfits as NO
+        self.run(lambda worker=None: NO.component_names(self.fs), busy="listing the game's components",
+                 on_result=lambda names: self._new_component_dialog(sorted(set(names.values()))))
+
+    def _new_component_dialog(self, names: List[str]):
+        from ..modding import api, colourways as CW
+        # the components of the mod's new outfits first, the selected outfit's before the others
+        cur, known = self.cur_new_outfit(), {}
+        for no in ([cur] if cur else []) + list(self.spec.get("new_outfits") or []):
+            for n, (looks, _d) in self._looks_of(no).items():
+                if looks:
+                    known.setdefault(n, looks)
+        dlg = QDialog(self); dlg.setWindowTitle("New component"); dlg.resize(620, 190)
+        v = QVBoxLayout(dlg)
+        lbl = QLabel("A new variant of a hoodie, cape, hair piece or other separate object. The game's own stay as they are.")
+        lbl.setWordWrap(True); v.addWidget(lbl)
+        form = QFormLayout()
+        comp, base, name = QComboBox(), QComboBox(), QLineEdit()
+        comp.setEditable(True); comp.setInsertPolicy(QComboBox.NoInsert)
+        comp.completer().setFilterMode(Qt.MatchContains); comp.completer().setCompletionMode(QCompleter.PopupCompletion)
+        comp.addItems(list(known) + [n for n in names if n not in known])
+        form.addRow("Component", comp); form.addRow("Copy of", base); form.addRow("Name", name)
+        v.addLayout(form)
+        err = QLabel(); err.setStyleSheet("color: #d0503c"); err.setWordWrap(True); v.addWidget(err)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel); v.addWidget(bb)
+        def looks_of(n):
+            if n not in known:
+                known[n] = CW.choices(self.fs, n, self._object_of(n), api.not_from(self.fs)) if n in names else []
+            return known[n]
+        def fill(*_):
+            n = comp.currentText().strip()
+            base.clear()
+            for label, drm, worn in looks_of(n):
+                base.addItem(self._look_text(label, worn), drm)
+            err.setText("" if base.count() or n not in names else "The game has no variants of this object, so a new one "
+                                                                  "cannot be added.")
+            want = self._picked_drm(cur, n) if cur else None
+            if want and base.findData(want) >= 0:
+                base.setCurrentIndex(base.findData(want))
+        comp.currentTextChanged.connect(fill); fill()
+        def accept():
+            if not base.count():
+                err.setText(err.text() or "Pick a component from the list."); return
+            if not name.text().strip():
+                err.setText("Enter a name."); return
+            dlg.accept()
+        bb.accepted.connect(accept); bb.rejected.connect(dlg.reject)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        lst = self.spec.setdefault("new_components", [])
+        key = re.sub(r"[^a-z0-9]+", "_", name.text().lower()).strip("_") or "component"
+        used = {x.get("key") for x in lst}
+        k2, n = key, 2
+        while k2 in used:
+            k2 = f"{key}_{n}"; n += 1
+        lst.append({"key": k2, "name": name.text().strip(), "component": comp.currentText().strip(), "base": base.currentData()})
+        self.refresh_tree(select={"kind": "newcomponent", "drm": None, "list": "new_components", "index": len(lst) - 1})
+
+    def _object_of(self, name: str) -> Optional[int]:
+        from ..modding import newoutfits as NO
+        return next((i for i, n in NO.component_names(self.fs).items() if n == name), None)
+
     def add_new_outfit(self):
+        """A new outfit: a copy of one of the game's outfits, in any of its colorways."""
         if not self.ensure_mod():
             return
         def go(cat):
-            from ..modding.newoutfits import records
-            outs = [it for it in cat.items if it.kind == "PlayerOutfit" and it.outfit is not None]
-            od = cat.outfits
-            rows, seen = [], set()
-            for it in outs:
-                key = od.cstr(od.s0.get(it.outfit)) if od is not None else None
-                if key and key not in seen:
-                    seen.add(key)
-                    rows.append(f"{key}   |  {it.hero}  |  {it.name}")
-            r = pick_from_list(self, "New outfit", "Start from a copy of (the outfit's model, materials and colours):", sorted(rows))
-            if not r:
+            got = self._new_outfit_dialog(cat)
+            if not got:
                 return
-            base = r.split()[0]
-            name, ok = QInputDialog.getText(self, "New outfit", "Name shown on the card:", text="My Outfit")
-            if not ok or not name:
-                return
-            key = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "outfit"
             lst = self.spec.setdefault("new_outfits", [])
+            key = re.sub(r"[^a-z0-9]+", "_", got["name"].lower()).strip("_") or "outfit"
             used = {x.get("key") for x in lst}
             k2, n = key, 2
             while k2 in used:
                 k2 = f"{key}_{n}"; n += 1
-            lst.append({"key": k2, "base": base, "name": name, "rarity": "legendary"})
+            lst.append({"key": k2, **got, "rarity": "legendary"})
             self.refresh_tree(select={"kind": "newoutfit", "drm": None, "list": "new_outfits", "index": len(lst) - 1})
         self.load_catalog(go)
+
+    def _new_outfit_dialog(self, cat) -> Optional[dict]:
+        """{base, name} and, unless it starts from the default look, {base_colourway} of a new_outfits entry."""
+        from ..modding.newoutfits import base_outfits
+        rows = base_outfits(cat)                              # [(key, hero, name, [(colourway key, name)])]
+        dlg = QDialog(self); dlg.setWindowTitle("New outfit"); dlg.resize(720, 600)
+        v = QVBoxLayout(dlg); v.addWidget(QLabel("Start from which outfit?"))
+        flt = QLineEdit(); flt.setPlaceholderText("filter"); v.addWidget(flt)
+        lst = QListWidget(); v.addWidget(lst, 1)
+        for key, hero, name, looks in rows:
+            it = QListWidgetItem(f"{name or key}   |  {hero}  |  {key}" + (f"  |  {len(looks)} colorways" if len(looks) > 1 else ""))
+            it.setData(Qt.UserRole, (key, name, looks)); lst.addItem(it)
+        form = QFormLayout(); look, title = QComboBox(), QLineEdit()
+        form.addRow("Start from colorway", look); form.addRow("Name on the card", title); v.addLayout(form)
+        err = QLabel(); err.setStyleSheet("color: #d0503c"); v.addWidget(err)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel); v.addWidget(bb)
+
+        def picked(*_):
+            it = lst.currentItem()
+            looks = it.data(Qt.UserRole)[2] if it is not None else []
+            look.clear()
+            for k, (key, name) in enumerate(looks):
+                look.addItem(f"{name or key}{' (default)' if k == 0 else ''}", "" if k == 0 else key)
+            look.setEnabled(len(looks) > 1)
+
+        def narrow(text):
+            want = text.lower().split()
+            for k in range(lst.count()):
+                lst.item(k).setHidden(not all(x in lst.item(k).text().lower() for x in want))
+            cur = lst.currentItem()
+            if cur is None or cur.isHidden():
+                lst.setCurrentRow(next((k for k in range(lst.count()) if not lst.item(k).isHidden()), -1))
+
+        def accept():
+            if lst.currentItem() is None:
+                err.setText("Pick an outfit from the list."); return
+            if not title.text().strip():
+                err.setText("Enter a name."); return
+            dlg.accept()
+
+        title.textEdited.connect(lambda *_: err.setText(""))
+        lst.currentItemChanged.connect(picked); flt.textChanged.connect(narrow)
+        bb.accepted.connect(accept); bb.rejected.connect(dlg.reject)
+        cur = self.cur_new_outfit() or {}                     # the selected new outfit's base first
+        lst.setCurrentRow(next((k for k, r in enumerate(rows) if r[0] == cur.get("base")), 0))
+        if lst.currentItem() is not None:
+            lst.scrollToItem(lst.currentItem())
+        if dlg.exec() != QDialog.Accepted:
+            return None
+        out = {"base": lst.currentItem().data(Qt.UserRole)[0], "name": title.text().strip()}
+        if look.currentData():
+            out["base_colourway"] = look.currentData()
+        return out
 
     WEAPON_BASES = {
         "Captain America shield": ("shield", "captain_america",
@@ -2830,60 +3169,131 @@ class ModWorkshop(QMainWindow):
 
     def _fill_components(self, no: dict, sp):
         from ..modding import manager as MG, newoutfits as NO
-        key = (sp.mod, sp.key, sp.base)
+        key = self._start_id(no)
         self.__dict__.setdefault("_no_comps", {})
         got = self._no_comps.get(key)
         if got is not None:
             self._show_components(no, got); return
         cache = MG.registry(Path(self.game_dir)) / "hero_puppets.json"
-        def work(worker=None):
-            return NO.donor_components(self.fs, sp, cache)
-        def done(res):
-            self._no_comps[key] = res
-            if self.cur_new_outfit() is no:
-                self._show_components(no, res)
-        self.run(work, on_result=done, busy="reading the donor's native components")
+        def go(cat):
+            def work(worker=None):
+                comps, donor = NO.donor_components(self.fs, sp, cache)
+                return comps, donor, NO.component_looks(self.fs, cat, sp, comps, cache)
+            def done(res):
+                self._no_comps[key] = res
+                if self.cur_new_outfit() is no:
+                    self._show_components(no, res)
+                    self.update_3d_preview_for_outfit()
+            self.run(work, on_result=done, busy="reading the donor's native components")
+        self.load_catalog(go)
+
+    @staticmethod
+    def _look_text(label: str, worn: List[str]) -> str:
+        """"Alumnus Suit (Version_02)": a variant by the game outfits that wear it."""
+        if not worn:
+            return label
+        return f"{', '.join(worn[:2])}{f' + {len(worn) - 2} more' if len(worn) > 2 else ''} ({label})"
 
     def _show_components(self, no: dict, res):
-        from PySide6.QtWidgets import QListWidgetItem
-        comps, donor = res
-        rule = no.get("native_components") or {}
-        inc = rule.get("include") or []
-        inc = [inc] if isinstance(inc, str) else list(inc)
-        exc = rule.get("exclude") or []
-        exc = [exc] if isinstance(exc, str) else list(exc)
-        every = bool(rule) and (not inc or "*" in inc)   # no field = none (as built); "*"/empty = all
+        comps, donor, looks = res
+        from ..modding.colourways import _bare
+        own = [nc for nc in self.spec.get("new_components") or []]
         self._filling = True
-        self.no_comp.clear()
-        for name, cid in comps:
-            it = QListWidgetItem(name)
+        self.no_comp.setRowCount(0)
+        for r, (name, cid) in enumerate(comps):
+            self.no_comp.insertRow(r)
+            it = ro(name)
             it.setData(Qt.UserRole, (name, cid))
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-            on = True if every else (name in inc or cid in inc)
-            if name in exc or cid in exc:
-                on = False
+            on = self._keeps(no, name, cid)
             it.setCheckState(Qt.Checked if on else Qt.Unchecked)
-            self.no_comp.addItem(it)
+            self.no_comp.setItem(r, 0, it)
+            cb = QComboBox()
+            have, default = looks.get(name) or ([], None)
+            for nc in own:
+                if have and _bare(str(nc.get("component"))) == _bare(str(name)):
+                    cb.addItem(f"{nc.get('name') or nc.get('key')}  (new component)", nc.get("key"))
+                    cb.setItemData(cb.count() - 1, self.component_mesh(nc), Qt.ToolTipRole)
+            if cb.count():
+                cb.insertSeparator(cb.count())
+            for label, drm, worn in have:
+                cb.addItem(self._look_text(label, worn), drm)
+                cb.setItemData(cb.count() - 1, drm + (f"\nWorn by: {', '.join(worn)}" if worn else ""), Qt.ToolTipRole)
+            if not have:
+                cb.addItem("(the game has no variants of it)", None)
+            want = self._picked(no, name)
+            if want is None:
+                want = default
+            elif want.lower().startswith("charactermesh__") or "\\" in want:
+                want = _bare(want)
+            if have and cb.findData(want) < 0:            # written by hand and not there: the build reports it
+                cb.addItem(f"{want}  (not found)", want)
+            cb.setCurrentIndex(max(0, cb.findData(want)))
+            cb.setEnabled(on and bool(have))
+            cb.activated.connect(lambda _i, name=name, cb=cb: self._variant_picked(name, cb.currentData()))
+            self.no_comp.setCellWidget(r, 1, cb)
         self._filling = False
         self.no_comp.setEnabled(bool(comps))
         self._component_note(no, donor, len(comps))
 
+    def _may_change_game(self, drm: str) -> bool:
+        """Ask once before changing one of the game's own variants of a component: every outfit that wears it changes."""
+        from ..modding.colourways import _bare
+        drm = _bare(drm)
+        if (not drm.startswith("charactermesh__dbi_") or drm in map(_bare, self.own_components())
+                or any(t and _bare(d) == drm for d, t in self.spec["targets"].items())):
+            return True
+        worn = next((w for no in self.spec.get("new_outfits") or [] for looks, _d in self._looks_of(no).values()
+                     for _l, d, w in looks if _bare(d) == drm and w), [])
+        return QMessageBox.question(
+            self, "Change the game's own variant",
+            "This is one of the game's own variants. Your change shows on every outfit that wears it"
+            + (f":\n\n{', '.join(worn)}" if worn else ".")
+            + "\n\nTo change only your own outfit, answer No, make a New component... and pick it in the outfit's "
+              "Native components list.\n\nChange the game's variant?") == QMessageBox.Yes
+
     def _components_changed(self, *_):
+        from ..modding.colourways import _bare
         no = self.cur_new_outfit()
         if self._filling or no is None:
             return
-        picked = []
-        for k in range(self.no_comp.count()):
-            it = self.no_comp.item(k)
+        picked, kept = [], set()
+        for k in range(self.no_comp.rowCount()):
+            it = self.no_comp.item(k, 0)
+            name, cid = it.data(Qt.UserRole)
             if it.checkState() == Qt.Checked:
-                name, cid = it.data(Qt.UserRole)
                 picked.append(cid if str(name).startswith("object ") else name)
+                kept.add(_bare(str(name)))
         if picked:
             no["native_components"] = {"include": picked}
         else:
             no.pop("native_components", None)
-        self._component_note(no, None, self.no_comp.count())
+        wear = {k: v for k, v in (no.get("native_colourways") or {}).items() if _bare(str(k)) in kept}
+        no["native_colourways"] = wear                    # an object that does not spawn wears nothing
+        if not wear:
+            no.pop("native_colourways")
+        self._components_done(no)
+
+    def _variant_picked(self, name: str, want: Optional[str]):
+        from ..modding.colourways import _bare
+        no = self.cur_new_outfit()
+        if self._filling or no is None or not want:
+            return
+        wear = {k: v for k, v in (no.get("native_colourways") or {}).items() if _bare(str(k)) != _bare(str(name))}
+        if want != self._looks_of(no).get(name, ([], None))[1]:       # the default look needs no entry
+            wear[name] = want
+        no["native_colourways"] = wear
+        if not wear:
+            no.pop("native_colourways")
+        self._components_done(no)
+
+    def _components_done(self, no: dict):
+        """After a change to what the outfit spawns or wears."""
+        res = self.__dict__.get("_no_comps", {}).get(self._start_id(no))
+        if res:                                           # later: this runs inside a signal of the table's widgets
+            QTimer.singleShot(0, lambda: self._show_components(no, res) if self.cur_new_outfit() is no else None)
         self.refresh_tree(keep=True)
+        self.update_3d_preview_for_outfit()
 
     def _component_note(self, no: dict, donor: Optional[int], total: int):
         # absent field: nothing is inherited yet, exactly as the build does it
@@ -2891,7 +3301,7 @@ class ModWorkshop(QMainWindow):
             self.no_comp_note.setText("This donor has no separate objects that the game binds to it, so there is "
                                       "nothing to inherit here.")
             return
-        kept = sum(1 for k in range(self.no_comp.count()) if self.no_comp.item(k).checkState() == Qt.Checked)
+        kept = sum(1 for k in range(self.no_comp.rowCount()) if self.no_comp.item(k, 0).checkState() == Qt.Checked)
         if not kept:
             self.no_comp_note.setText("Nothing checked: the new outfit spawns none of the donor's own objects.")
             return
@@ -2905,13 +3315,14 @@ class ModWorkshop(QMainWindow):
         self._filling = True
         self.no_title.setText(f"New outfit: {no.get('name') or no.get('key')}")
         self.no_key.setText(no.get("key", ""))
-        self.no_base.setText(no.get("base", ""))
+        self.no_base.setText(no.get("base", "") + (f", colorway {no['base_colourway']}" if no.get("base_colourway") else ""))
         self.no_name.setText(no.get("name", ""))
         self.no_desc.setPlainText(no.get("description", ""))
         self.no_rarity.setCurrentText(no.get("rarity") or KEEP)
         self.no_icon.setText(no.get("icon", ""))
         self.no_mesh.setText(self.new_outfit_mesh(no) or "(working it out...)")
         self.no_warn.setText("")
+        self.no_comp.setRowCount(0)      # not another outfit's objects while reading
         self._filling = False
         sel = dict(self.sel)
         def show(sp):
@@ -2921,7 +3332,7 @@ class ModWorkshop(QMainWindow):
                 self.update_3d_preview_for_outfit()
         def fail(e):
             self.no_warn.setText(str(e))
-        self.resolve_new_outfit(no, show)
+        self.resolve_new_outfit(no, show, fail)
 
     def _new_outfit_changed(self, *_):
         no = self.cur_new_outfit()
