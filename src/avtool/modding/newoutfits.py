@@ -783,15 +783,19 @@ def isolate_model(fs, sp: Spec, ov: modbuild.Override, base_entry) -> None:
 
 
 def _set_icons(d: DTP, rec: int, size: int, sp: Spec) -> None:
-    """Point a new record's image slots (path + the DTP id 8 bytes before it) at the outfit's own icons."""
+    """Point a new record's image slots (path + the DTP id 8 bytes before it) at the outfit's own icons.
+
+    Matched by kind (square / tall), not by path: the copied catalog node can show another colourway
+    than the outfit record (Kate's Bodysuit: Outfit05_V1 in the record, Outfit05_V3 on the node)."""
     if not sp.icons:
         return
     from . import icons as IC
+    own = {IC.kind(b): k for k, b in enumerate(sp.base_icons) if k < len(sp.icons)}
     for loc, path in IC.image_slots(d, rec, size):
-        for k, b in enumerate(sp.base_icons):
-            if path == b and k < len(sp.icons):
-                d.set_ptr(loc, d.add_string(sp.icons[k]))
-                d.set_id(loc - 8, sp.icon_ids[k])
+        k = own.get(IC.kind(path)) if IC.kind(path) else None
+        if k is not None:
+            d.set_ptr(loc, d.add_string(sp.icons[k]))
+            d.set_id(loc - 8, sp.icon_ids[k])
 
 
 def icon_overrides(fs, sp: Spec, image: Path, tex_ids: List[int], work: Path) -> List[modbuild.Override]:

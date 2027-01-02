@@ -41,9 +41,16 @@ def image_slots(d, start: int, size: int) -> List[Tuple[int, str]]:
     return out
 
 
+def kind(path: str) -> Optional[str]:
+    """"square", "tall" or None (128x256 hero cards), by folder.  Not by file name: Black Panther's
+    square images are named MP_* too."""
+    p = path.lower()
+    return "tall" if "\\256x512\\" in p else None if "\\128x256\\" in p else "square"
+
+
 def square_and_tall(paths: List[str]) -> Tuple[Optional[str], Optional[str]]:
-    sq = next((p for p in paths if "\\256x512\\" not in p.lower() and "mp_" not in p.lower().split("\\")[-1]), None)
-    tall = next((p for p in paths if "\\256x512\\" in p.lower()), None)
+    sq = next((p for p in paths if kind(p) == "square"), None)
+    tall = next((p for p in paths if kind(p) == "tall"), None)
     return sq, tall
 
 
